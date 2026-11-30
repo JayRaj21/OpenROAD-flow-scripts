@@ -5,9 +5,9 @@ Every significant change, decision, and planned next step is recorded here so th
 be resumed from a cold start without losing context. Update it after every working session.
 
 **Resuming? Read the Changelog entry "2026-11-30 — Start here", then the newer
-entries above it: "2026-11-30 (later)" corrects one of its next steps and
-"2026-12-01" gives the latest result.** The project overview and "Planned Next
-Steps" sections are out of date.
+entries above it: "2026-11-30 (later)" corrects one of its next steps, and
+"2026-11-30 (review)" gives the latest result as corrected by review.** The
+project overview and "Planned Next Steps" sections are out of date.
 
 ---
 
@@ -94,7 +94,68 @@ flow/ml/
 
 ## Changelog
 
-### 2026-12-01 — Power-estimate input experiment, result: the map helps every network a lot, and a blur of the map does about as well with no training
+### 2026-11-30 (review) — Independent review of the power-map result: the numbers hold, but the overall "tie" with the blur hides two opposite results
+
+An independent reviewer recomputed everything with its own code. All
+medians, Q1, the Q2 verdicts and counts, both gates and the placement-only
+construction of `power_grid` hold; the baselines refit from the raw files
+match; no temperature information reaches any prediction; three retrained
+V2P runs were bit-identical. At P0, Q2 gives the same verdicts. **Where this
+entry and the result entry below disagree, this one is right.**
+
+**1. The grid split (post hoc, uncorrected, exploratory).** HotSpot solved
+16 designs on a coarse grid (8 to 60 cells, upsampled) and 14 at full 64.
+The reviewer confirmed the 16 against die sizes
+(`arch_sweep.UPSAMPLED_KEYS_CORRECTED`). Rescaled medians; the counts below
+were rechecked from the stored results.
+
+| designs | blur | unet32 V2P | fno V2P | unet32 lower than blur | fno lower than blur |
+|---|---|---|---|---|---|
+| coarse (16) | 0.0063 | 0.0032 | 0.0042 | 14/16 | 13/16 |
+| native (14) | 0.0016 | 0.0021 | 0.0040 | 5/14 | 1/14 |
+
+Against `ridge_power` the pattern is the same (coarse 14/16 for both
+networks; native 3/14 and 1/14). A blur width chosen separately for each
+group, on training designs, left the coarse blur at 0.0054 (reviewer only).
+The overall "not shown to differ" is these two groups offsetting each other.
+Q1 does not depend on the split: the map helps in both groups.
+
+**2. The coarse-grid labels flatter the blur (reviewer only, not rerun by
+me).** On coarse designs the stored map is built and upsampled exactly like
+the label. Rebuilt directly at 64x64 from `3_place.odb`, the blur's median
+rises from 0.0027 to 0.0036 (coarse 0.0063 to 0.0096; native unchanged) and
+it is worse on all 30. This is not temperature leakage, and the labeller's
+grid choice depends only on die size, so a predictor could copy it. The
+networks were not retrained on 64x64 maps, so their numbers for that case
+are unknown.
+
+**Corrected wording for the result entry below.**
+- Replaces "a blur of the map does about as well with no training": overall,
+  no network is shown to beat a blur of the map. In an exploratory split the
+  blur has the lower error on the 14 native-grid designs and both V2P
+  networks have the lower error on the 16 coarse-grid ones.
+- Replaces "the networks needed it precomputed": with the map alone (V1P)
+  both networks were worse than the blur; with blurs of the map **and of the
+  four other inputs** (V2P) they were not shown to differ overall. Which
+  added channels matter was not isolated, nor were more training or capacity.
+- **Withdrawn:** "A larger network is unlikely to be the useful direction on
+  these labels." Network size was never varied, and trained networks beat the
+  blur on coarse designs.
+- **Qualified:** "ship the blur as the fast estimate". On coarse designs its
+  median error is about twice unet32 V2P's (0.0063 vs 0.0032).
+- unet32 V1P rescaled is 0.0081 (0.00815), not 0.0082.
+
+**Other.** The result entry and the top-of-file pointer were first dated
+2026-12-01; both are corrected to 2026-11-30. Pre-registration order cannot
+be proven: the rules were not committed separately, and the only evidence
+that they preceded training is my own statement and file edit times. The
+analysis does match the written rules. G-V1 is stored as counts only. The
+unit tests do not cover appending the map to the right design and flipping
+it with the target, training-only fitting in the baselines, the V1/V1P and
+V2/V2P pairing, or the gate and report code. The HTML report was regenerated
+with the corrected description and the grid-split caveat.
+
+### 2026-11-30 — Power-estimate input experiment, result: the map helps every network a lot, and a blur of the map does about as well with no training
 
 `training/power_input_eval.py`; design and rules in the entry below, written
 before any training. **No independent reviewer checked this run.** Gates:

@@ -339,7 +339,14 @@ def build_html(table, free_rows, q1, q2):
     ]
     parts += [f"<li>{esc(_sentence(c, q1_label))}</li>" for c in q1]
     parts.append("</ul><h2>With the map, do the networks beat simpler methods that also get it?</h2>")
-    parts.append("<p>'Not shown to differ' means the test could not tell them apart, not that they are equal.</p><ul>")
+    parts.append("<p>'Not shown to differ' means the test could not tell them apart, not that they are equal.</p>")
+    parts.append(
+        "<p><strong>Read these overall results with care.</strong> HotSpot solved 16 designs on a coarse grid "
+        "and 14 on the full grid. A later check, not planned in advance, found that the blur has lower error on "
+        "the 14 full-grid designs, while the networks given the map and blurs (V2P) have lower error on the 16 "
+        "coarse-grid ones. The overall results mix these two. The blur's score also relies on building its map "
+        "on the same grid HotSpot used. Details are in DESIGN_RUNS.md.</p><ul>"
+    )
     parts += [f"<li>{esc(_sentence(c, q2_label))}</li>" for c in q2]
     parts.append("</ul><h2>Typical error (lower is better) and ranking agreement (higher is better)</h2><div class='t'><table>")
     parts.append("<tr><th>network</th><th>as produced</th><th>rescaled per design</th></tr>")
@@ -348,8 +355,10 @@ def build_html(table, free_rows, q1, q2):
     parts.append("</table></div><h3>Simple methods</h3><div class='t'><table><tr><th>method</th><th>error (ranking)</th></tr>")
     parts += [f"<tr><td>{esc(n)}</td><td>{m:.4f} ({r:.2f})</td></tr>" for n, (m, r) in free_rows]
     parts.append(
-        "</table></div><p>Error is the median over 30 designs of mean squared error on maps scaled 0 to 1. "
-        "pblur_sel is a blur of the power map; +A also fits two numbers on the training designs. "
+        "</table></div><p>Error is the median over 30 designs of mean squared error on maps scaled 0 to 1; "
+        "for networks, each design's error is first averaged over 5 training runs. "
+        "pblur_sel is a blur of the power map with its width chosen on the training designs; "
+        "+A also fits two numbers on the training designs. "
         "ridge_power is a linear model that also gets the map.</p></body></html>"
     )
     return "".join(parts)
