@@ -4,6 +4,9 @@ This file is the **canonical development log** for the ML work on the `congestio
 Every significant change, decision, and planned next step is recorded here so the project can
 be resumed from a cold start without losing context. Update it after every working session.
 
+**Resuming? Start with the newest entry in the Changelog below** ("2026-11-30 — Start
+here"). The project overview and "Planned Next Steps" sections are out of date.
+
 ---
 
 ## Project Overview
@@ -88,6 +91,66 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-11-30 — Start here: current state, and catch-up for three changes that were never logged
+
+**Branch:** `thermal-solver` (pushed to `origin`). The header and project
+table at the top of this file and the "Planned Next Steps" section near the
+bottom are out of date (they predate September 2026 work and name the
+`congestion-ml` branch). Where they disagree with this entry or the dated
+entries below, trust the newer entries.
+
+**Catch-up (commits that changed code without a log entry).**
+- `8a3e2e865`: `training/view_report.py` rewritten in plain language, with a
+  card per candidate, percent change in error, a reason for each verdict and
+  a glossary. `arch_sweep.py --analyze` also began recording baseline and
+  candidate median MSE in `_report_data.json`; printed summaries unchanged.
+- `5dbc79820`: axis labels and a glossary entry for that report's red/blue
+  bars.
+- `c5b65e551`: the thermal model became pluggable. New
+  `models/thermal_arch.py`; `train_thermal.py` gained `--arch unet|fno`,
+  `--seed` and `--deterministic-algorithms`; `predict_thermal.py` and
+  `visualize_thermal.py` gained `--arch` and read a `<checkpoint>.json`
+  sidecar; `run_thermal_demo.sh` gained `--arch`. Defaults unchanged
+  (verified bit-for-bit at the time). Review caught a crash on the older
+  `thermal_lodo_*` sidecars with no `arch` key; fixed before the commit.
+
+**Where things stand.**
+- Production is still the U-Net with raw, unnormalised inputs. No experiment
+  here changed the production model or its default behaviour.
+- The placement-density feedback loop failed its go/no-go gate and was not
+  built.
+- FNO readiness pass: STAY ON U-NET.
+- Conclusions that are superseded and should not be quoted: "the thermal
+  U-Net ties blur", "FNO beats blur", "IR-drop models beat blur decisively
+  on error" (all from a mis-scaled blur baseline), and "FNO beats the U-Net"
+  without qualification.
+- Latest finding (2026-11-04 entry): per-design input normalisation roughly
+  halves the thermal U-Net's error and removes FNO's lead. A linear model on
+  normalised multi-scale features still has the lowest thermal median, and
+  the networks are not shown to differ from it (limited power). IR-drop
+  networks are not shown to beat a constant on error.
+- The HTML bake-off report (`view_report.py`) shows the original bake-off
+  verdicts, so its blur comparisons are outdated.
+
+**Open next steps (none started).**
+- A physically better power-related input feature (needs per-instance power
+  from the flow); today's inputs are geometric only.
+- If the thermal model is revisited for production: test `unet32` with
+  per-design input normalisation, apply the same transform at inference, and
+  pre-register the gate first.
+- XGBoost arm: never run (not installed).
+
+**How to run (from `flow/`).** Demo: `bash
+util/ml/congestion/run_thermal_demo.sh` (**overwrites**
+`checkpoints/thermal_best.pt`). No retraining:
+`inference/predict_thermal.py` and `inference/visualize_thermal.py` with
+`--checkpoint`. Tests: each `util/ml/congestion/tests/test_*.py` runs
+directly with `python3`.
+
+**Not in git.** `data/*.npz`, `experiments/` (result JSONs, summaries, HTML
+reports) and `checkpoints/` are gitignored. A fresh clone cannot rerun the
+experiments without regenerating the data.
 
 ### 2026-11-04 — Input-normalisation experiment, result: normalising the inputs roughly halves the thermal U-Net's error and removes FNO's lead; nothing helps IR-drop
 
