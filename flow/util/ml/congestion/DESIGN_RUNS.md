@@ -4,8 +4,9 @@ This file is the **canonical development log** for the ML work on the `congestio
 Every significant change, decision, and planned next step is recorded here so the project can
 be resumed from a cold start without losing context. Update it after every working session.
 
-**Resuming? Start with the newest entry in the Changelog below** ("2026-11-30 — Start
-here"). The project overview and "Planned Next Steps" sections are out of date.
+**Resuming? Read the Changelog entry "2026-11-30 — Start here", then the newer
+"2026-11-30 (later)" entry above it, which corrects one of its next steps.** The
+project overview and "Planned Next Steps" sections are out of date.
 
 ---
 
@@ -91,6 +92,71 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-11-30 (later) — Electromigration (Black's equation) feasibility checks, and a CORRECTION: HotSpot's power input is computable from placement
+
+Question: would a Black's-equation electromigration (EM) estimate
+(MTTF = A J^-n exp(Ea/kT)) be worth adding? Two checks were run, by hand,
+with no independent review. Nothing was built and no tracked data changed.
+
+**CORRECTION to the diagnostics, symmetric, input-normalisation and "Start
+here" entries (those are not edited).** They call `power_grid` the "true
+power map", "not available at inference", and say a better power feature
+needs per-instance power from the flow. **That is wrong.**
+`extract_thermal_labels.py:build_power_grid` builds it from the placement
+alone: each instance's area times a weight chosen from its master name
+(clock 5x, sequential 3x, macro 2x, combinational 1x), binned and rescaled
+to 10 W/mm^2 times die area. No power analysis or switching activity is
+involved. The same map can be computed from the placed ODB at inference.
+Consequences:
+- The thermal labels are HotSpot applied to this heuristic. The surrogate
+  learns "HotSpot of a weighted cell-area map", not heating from real power.
+- The "oracle" blur (median MSE 0.00265 with per-design min-max plus a
+  global affine fit on training designs; 0.0140 with the affine only, a
+  reviewer's scratch figure) is therefore a deployable baseline in
+  principle. With the same per-design min-max it is about 5 times lower
+  than the best network (0.0146) and `ridge_mm` (0.0127). It has not been
+  run as a production predictor. This says the task, as labelled, is close
+  to a blur of a map the networks were never given.
+- The cheap next experiment is to add the weighted-area map as an input
+  channel, or to use its calibrated blur directly. It is not a bigger
+  data-collection job.
+- Separate quirk: for small dies the saved `power_grid` is upsampled with
+  `scipy.ndimage.zoom`, which does not conserve the total (nangate45/gcd
+  saves a 0.98 W sum; HotSpot was given 0.0135 W). HotSpot's input is not
+  affected, and per-design min-max removes the scale. Do not read the saved
+  sum as chip power.
+
+**EM check 1, per-segment current: works on the one design tried.**
+Image `openroad/orfs-ml:latest` (OpenROAD 26Q2-1671) supports
+`analyze_power_grid -enable_em -em_outfile`. On nangate45/gcd `6_final`
+(VDD) it wrote 2,993 segments: end layers and coordinates plus current
+(2,946 in metal1; the rest are layer-to-layer or metal4). Wire widths can be
+read from the ODB special wires (metal1 0.17 um, metal4 0.48 um) and metal
+thickness from the tech LEF (metal1 0.13 um); the LEF has no
+current-density limits. Rough peak, assuming the peak metal1 current
+(2.23e-5 A) is in a 0.17 um rail: about 1.0e5 A/cm^2. Not done: matching
+each segment to its width, via cross-sections, other platforms. PDNSim fell
+back to a default bump pattern (PSM-0073: 140 um pitch on a 36.7 um die),
+so the current distribution depends on an assumed source placement.
+
+**EM check 2, realistic temperature: fails with the current labels.**
+Absolute temperatures are set by assumptions: a fixed 10 W/mm^2 (on
+nangate45/gcd that is 0.0135 W against 0.00029 W total power reported by
+PDNSim, about 47x), package geometry scaled to each die, and a per-design
+`r_convec`. Label peaks run 135 to 235 C across all 30 designs. The
+extractor's own docstring says not to treat them as pinned. They are not
+usable in Black's equation, and the ML outputs (relative 0-1 maps) are not
+either. Calibrating them would need real power and real package data.
+Expectation, not measured: on dies this small, realistic power would give a
+nearly uniform temperature, so it would barely change a relative EM ranking.
+
+**Assessment.** A relative EM ranking of power-grid segments by current
+density is feasible as a deterministic post-processing step, with stated
+assumptions for n and the source placement. Coupling it to temperature
+should use assumed temperatures shown as a sensitivity, not these labels.
+It would not give lifetimes, would not be signoff, would not cover signal
+or clock nets, and ignores the Blech short-length effect.
 
 ### 2026-11-30 — Start here: current state, and catch-up for three changes that were never logged
 
