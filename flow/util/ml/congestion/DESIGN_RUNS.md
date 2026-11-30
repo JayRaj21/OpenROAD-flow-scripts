@@ -94,6 +94,17 @@ flow/ml/
 
 ## Changelog
 
+### 2026-11-30 (report) — Power-map report rewritten to be readable
+
+The HTML from `power_input_eval.py --stage analyze` now opens with short
+plain-language answers, shows one labelled bar chart (error score = median
+MSE x 1000, shorter is better) with plain method names, adds a table split
+by native vs coarse HotSpot grid computed from the stored results, and moves
+the statistics into a collapsed section. The numeric summary is
+byte-identical to before. The split table also shows that on the 14 native
+designs `ridge_power` has the lowest median (about 0.0014, blur 0.0016), and
+on the 16 coarse designs it is worse than the blur (about 0.0080 vs 0.0063).
+
 ### 2026-11-30 (review) — Independent review of the power-map result: the numbers hold, but the overall "tie" with the blur hides two opposite results
 
 An independent reviewer recomputed everything with its own code. All

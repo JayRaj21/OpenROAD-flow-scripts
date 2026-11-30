@@ -33,7 +33,7 @@ sys.path.insert(0, _HERE)
 
 import input_norm_eval as ine  # noqa: E402
 import symmetric_eval as se  # noqa: E402
-from arch_sweep import _make_family_folds, _score  # noqa: E402
+from arch_sweep import UPSAMPLED_KEYS_CORRECTED, _make_family_folds, _score  # noqa: E402
 
 _CONGESTION = os.path.abspath(os.path.join(_HERE, ".."))
 _FLOW = os.path.abspath(os.path.join(_CONGESTION, "..", "..", ".."))
@@ -310,7 +310,11 @@ def stage_analyze(args, payload):
     payload["baselines"], payload["analysis"] = free, {"q1": q1, "q2": q2}
     se.write_summary(SUMMARY, lines)
     with open(REPORT, "w") as f:
-        f.write(build_html(table, free_rows, q1, q2))
+        per_design = {}
+        for _, key, is_net in CHART_ROWS:
+            series = net(*key.split(), "P1") if is_net else base(key)
+            per_design[key] = se.per_design(series, "mse")
+        f.write(build_html(table, free_rows, q1, q2, grid_split(per_design, UPSAMPLED_KEYS_CORRECTED)))
     print("\n".join(lines))
 
 
@@ -322,46 +326,152 @@ def _sentence(c, label):
     )
 
 
-def build_html(table, free_rows, q1, q2):
-    esc = html.escape
-    parts = [
-        "<!doctype html><html><head><meta charset='utf-8'><title>Power-map input</title><style>",
-        ":root{color-scheme:light dark;--bg:#fff;--fg:#1a1a1a;--line:#ccc}",
-        "@media(prefers-color-scheme:dark){:root{--bg:#161616;--fg:#e8e8e8;--line:#444}}",
-        "body{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem}",
-        ".t{overflow-x:auto}table{border-collapse:collapse}td,th{border:1px solid var(--line);padding:.25rem .6rem;text-align:right}",
-        "th:first-child,td:first-child{text-align:left}li{margin:.5rem 0}</style></head><body>",
-        "<h1>Does the power estimate help the thermal model?</h1>",
-        "<p>The power estimate is cell area weighted by cell type. It is the same map HotSpot uses to make the "
-        "temperature labels, so this measures how well each method uses HotSpot's input, not real chip heating. "
-        "V1P and V2P are the models given the map; V1 and V2 are the same models without it.</p>",
-        "<h2>Does adding the map help each network?</h2><ul>",
+# Plain names for the main chart: (label, results key, is a neural network).
+CHART_ROWS = [
+    ("U-Net, not given the power map", "unet32 V2", True),
+    ("U-Net, given the power map", "unet32 V2P", True),
+    ("FNO, not given the power map", "fno V2", True),
+    ("FNO, given the power map", "fno V2P", True),
+    ("Blur of the power map (no neural network)", "pblur_sel|P1", False),
+    ("Linear model given the power map", "ridge_power|P1", False),
+]
+PLAIN_ARCH = {"unet32": "U-Net", "fno": "FNO"}
+
+
+def grid_split(per_design, coarse_keys):
+    """{row key: {design: error}} -> [(group description, n, {row key: median})]."""
+    keys = sorted(next(iter(per_design.values())))
+    groups = [
+        ("HotSpot ran at full detail", [k for k in keys if k not in coarse_keys]),
+        ("HotSpot ran on a coarse grid for a small chip", [k for k in keys if k in coarse_keys]),
     ]
-    parts += [f"<li>{esc(_sentence(c, q1_label))}</li>" for c in q1]
-    parts.append("</ul><h2>With the map, do the networks beat simpler methods that also get it?</h2>")
-    parts.append("<p>'Not shown to differ' means the test could not tell them apart, not that they are equal.</p>")
-    parts.append(
-        "<p><strong>Read these overall results with care.</strong> HotSpot solved 16 designs on a coarse grid "
-        "and 14 on the full grid. A later check, not planned in advance, found that the blur has lower error on "
-        "the 14 full-grid designs, while the networks given the map and blurs (V2P) have lower error on the 16 "
-        "coarse-grid ones. The overall results mix these two. The blur's score also relies on building its map "
-        "on the same grid HotSpot used. Details are in DESIGN_RUNS.md.</p><ul>"
+    return [
+        (name, len(g), {row: float(np.median([v[k] for k in g])) for row, v in per_design.items()})
+        for name, g in groups
+        if g
+    ]
+
+
+def _help_answer(q1):
+    counts = " and ".join(
+        f"the {PLAIN_ARCH[c['label'].split()[0]]} on {c['wins']} of {c['n']} chip designs"
+        for c in q1
+        if " V2P " in c["label"]
     )
-    parts += [f"<li>{esc(_sentence(c, q2_label))}</li>" for c in q2]
-    parts.append("</ul><h2>Typical error (lower is better) and ranking agreement (higher is better)</h2><div class='t'><table>")
-    parts.append("<tr><th>network</th><th>as produced</th><th>rescaled per design</th></tr>")
-    for name, cells in table:
-        parts.append(f"<tr><td>{esc(name)}</td>" + "".join(f"<td>{m:.4f} ({r:.2f})</td>" for m, r in cells) + "</tr>")
-    parts.append("</table></div><h3>Simple methods</h3><div class='t'><table><tr><th>method</th><th>error (ranking)</th></tr>")
-    parts += [f"<tr><td>{esc(n)}</td><td>{m:.4f} ({r:.2f})</td></tr>" for n, (m, r) in free_rows]
-    parts.append(
-        "</table></div><p>Error is the median over 30 designs of mean squared error on maps scaled 0 to 1; "
-        "for networks, each design's error is first averaged over 5 training runs. "
-        "pblur_sel is a blur of the power map with its width chosen on the training designs; "
-        "+A also fits two numbers on the training designs. "
-        "ridge_power is a linear model that also gets the map.</p></body></html>"
+    if all(c["verdict"] == "Better" for c in q1):
+        return "Yes.", f"Both networks became more accurate: {counts}."
+    return "Not clearly.", f"Designs that improved: {counts}."
+
+
+def _blur_answer(q2):
+    versus_blur = [c for c in q2 if c["label"].endswith("pblur_sel|P1")]
+    given = [c for c in versus_blur if " V2P " in c["label"]]
+    sharp = [c for c in versus_blur if " V1P " in c["label"]]
+    head = "At least one does." if any(c["verdict"] == "Better" for c in given) else "Not shown overall."
+    if all(c["verdict"] == "Indistinguishable" for c in given):
+        text = (
+            "When the networks also got blurred copies of their inputs, the test could not tell them "
+            "apart from the blur. That does not prove they are equally good."
+        )
+    else:
+        text = "Results differ by network; see the statistics at the bottom."
+    if sharp and all(c["verdict"] == "Worse" for c in sharp):
+        text += " Without those blurred copies, both networks did worse than the blur."
+    return head, text
+
+
+def build_html(table, free_rows, q1, q2, split):
+    esc = html.escape
+    rescaled = {name: cells[1][0] for name, cells in table}
+    rescaled.update({name: m for name, (m, _) in free_rows})
+    top = max(rescaled[key] for _, key, _ in CHART_ROWS)
+    bars = "".join(
+        f"<div class='row'><div class='name'>{esc(label)}</div>"
+        f"<div><div class='bar {'net' if is_net else 'simple'}' style='width:{100 * rescaled[key] / top:.1f}%'></div></div>"
+        f"<div class='num'>{rescaled[key] * 1000:.1f}</div></div>"
+        for label, key, is_net in CHART_ROWS
     )
-    return "".join(parts)
+
+    labels = {key: label for label, key, _ in CHART_ROWS}
+    best = [min(meds, key=meds.get) for _, _, meds in split]
+    split_head = "".join(f"<th>{esc(name)}<br>({n} designs)</th>" for name, n, _ in split)
+    split_body = "".join(
+        f"<tr><td>{esc(label)}</td>"
+        + "".join(
+            f"<td class='best'>{meds[key] * 1000:.1f} (lowest)</td>" if best[i] == key else f"<td>{meds[key] * 1000:.1f}</td>"
+            for i, (_, _, meds) in enumerate(split)
+        )
+        + "</tr>"
+        for label, key, _ in CHART_ROWS
+    )
+    split_answer = " ".join(
+        f"Where {name} ({n} designs), the lowest error came from: {labels[best[i]]}."
+        for i, (name, n, _) in enumerate(split)
+    )
+    help_head, help_text = _help_answer(q1)
+    blur_head, blur_text = _blur_answer(q2)
+
+    full = "".join(
+        f"<tr><td>{esc(name)}</td>" + "".join(f"<td>{m:.4f} ({r:.2f})</td>" for m, r in cells) + "</tr>"
+        for name, cells in table
+    )
+    simple = "".join(f"<tr><td>{esc(n)}</td><td>{m:.4f} ({r:.2f})</td></tr>" for n, (m, r) in free_rows)
+    stats_list = "".join(f"<li>{esc(_sentence(c, q1_label))}</li>" for c in q1)
+    stats_list += "".join(f"<li>{esc(_sentence(c, q2_label))}</li>" for c in q2)
+
+    return "".join(
+        [
+            "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>",
+            "<title>Power map results</title><style>",
+            ":root{color-scheme:light dark;--bg:#fcfcfb;--card:#fff;--fg:#0b0b0b;--mut:#52514e;--line:#e0dfda;--net:#2a78d6;--simple:#eb6834}",
+            "@media(prefers-color-scheme:dark){:root{--bg:#1a1a19;--card:#242321;--fg:#fff;--mut:#c3c2b7;--line:#3a3933;--net:#3987e5;--simple:#d95926}}",
+            "body{background:var(--bg);color:var(--fg);font:18px/1.6 system-ui,sans-serif;max-width:52rem;margin:0 auto;padding:1.5rem 1rem 3rem}",
+            "h1{font-size:1.7rem;line-height:1.25}h2{font-size:1.25rem;margin-top:2.5rem}",
+            ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.9rem 1.1rem;margin:.8rem 0}",
+            ".card h3{margin:0 0 .25rem;font-size:1.05rem}.card p{margin:.25rem 0}.mut{color:var(--mut)}",
+            ".row{display:grid;grid-template-columns:minmax(0,17rem) minmax(0,1fr) 3.5rem;gap:.75rem;align-items:center;margin:.55rem 0}",
+            ".name{font-size:.95rem;line-height:1.35}.bar{height:1.1rem;border-radius:0 4px 4px 0;min-width:2px}",
+            ".bar.net{background:var(--net)}.bar.simple{background:var(--simple)}.num{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}",
+            ".key{display:inline-block;width:.8rem;height:.8rem;border-radius:2px;margin:0 .35rem 0 1rem}.key:first-child{margin-left:0}",
+            ".t{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:.95rem}td,th{border-bottom:1px solid var(--line);padding:.5rem .6rem;text-align:right;vertical-align:top}",
+            "th:first-child,td:first-child{text-align:left}.best{font-weight:700}",
+            "details{margin-top:2.5rem}summary{cursor:pointer;font-weight:600}details li{font-size:.9rem;margin:.4rem 0}",
+            "@media(max-width:34rem){.row{grid-template-columns:minmax(0,1fr) 3.5rem}.name{grid-column:1/-1}}",
+            "</style></head><body>",
+            "<h1>Does giving the thermal model a power estimate help?</h1>",
+            "<p>The model predicts where a chip will run hot. The <strong>power map</strong> is a rough estimate "
+            "of where power is used, worked out from the size and type of each cell in the layout.</p>",
+            "<h2>Short answers</h2>",
+            f"<div class='card'><h3>Does the power map help? {esc(help_head)}</h3><p>{esc(help_text)}</p></div>",
+            f"<div class='card'><h3>Do the networks beat a simple blur of the map? {esc(blur_head)}</h3><p>{esc(blur_text)}</p></div>",
+            f"<div class='card'><h3>Is that the whole story? No.</h3><p>{esc(split_answer)}</p>"
+            "<p class='mut'>This split was noticed after the results were in, so treat it as something to test next.</p></div>",
+            "<h2>Prediction error, all 30 designs</h2><p><strong>Shorter bar = more accurate.</strong></p>",
+            "<p class='mut'><span class='key' style='background:var(--net)'></span>Neural network"
+            "<span class='key' style='background:var(--simple)'></span>Simpler method</p>",
+            bars,
+            "<p class='mut'>Error score: each map is scaled from 0 to 1; the score is the average squared "
+            "difference from HotSpot, times 1,000, for the middle (median) design. All predictions are rescaled "
+            "to 0 to 1 in the same way. Network scores are averaged over 5 training runs. Every network shown "
+            "also got blurred copies of its inputs.</p>",
+            "<h2>The same score, split by how HotSpot ran</h2>",
+            f"<div class='t'><table><tr><th>Method</th>{split_head}</tr>{split_body}</table></div>",
+            "<h2>What these results cannot tell you</h2><ul>",
+            "<li>How hot a real chip gets. The comparison is with the HotSpot simulator, and HotSpot was fed "
+            "this same power map.</li>",
+            "<li>Temperatures in degrees. Only the pattern of hotter and cooler areas is predicted.</li>",
+            "<li>How the blur would score if its map were not built on the same grid HotSpot used. An early check "
+            "suggests worse; see DESIGN_RUNS.md.</li></ul>",
+            "<details><summary>Full statistics (for technical readers)</summary>",
+            "<p>The tests of whether the map helps compare outputs as produced. The tests against simpler methods "
+            "compare rescaled outputs. Errors here are not multiplied by 1,000; ranking agreement (Spearman) is "
+            "in brackets. V1P and V2P were given the map; V2 and V2P also got blurred inputs.</p>",
+            f"<div class='t'><table><tr><th>Network</th><th>As produced</th><th>Rescaled</th></tr>{full}</table></div>",
+            f"<div class='t'><table><tr><th>Simpler method</th><th>Error (ranking)</th></tr>{simple}</table></div>",
+            f"<ul>{stats_list}</ul></details></body></html>",
+        ]
+    )
 
 
 def main():
