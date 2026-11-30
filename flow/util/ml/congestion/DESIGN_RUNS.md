@@ -94,6 +94,59 @@ flow/ml/
 
 ## Changelog
 
+### 2026-11-30 (integration) — The power estimate is now an optional input of the production thermal scripts
+
+Asked for by the user. Not independently reviewed. Defaults are unchanged.
+
+**Code.** `data_collection/extract_power_estimate.py` makes
+`<name>_power_estimate.npz` from `3_place.odb` (`--odb/--out` for one design,
+`--backfill` for all with features), reusing the label extractor's function
+and grid choice and never reading labels. `training/thermal_inputs.py` adds
+input modes `raw` (default) and `power` (26 channels, the V2P processing).
+`train_thermal.py --inputs power` writes to `checkpoints/power/` and refuses
+the default folder. The checkpoint sidecar records `inputs`;
+`predict_thermal.py` (new `--power`) and `visualize_thermal.py` read it and
+build matching inputs. `inference/compare_thermal_report.py` writes a
+side-by-side page. `run_thermal_demo.sh` and `extract_features.py` do not
+make power estimates yet; run the new extractor for new designs. The
+`predict_thermal.py --odb` path for power models was not run.
+
+**Checks.** Power inputs are bit-identical to the experiment's V2P inputs on
+all 30 designs, and all 30 estimates equal the labels' `power_grid` exactly
+(`tests/test_thermal_inputs.py`, 5 tests). Default behaviour: prediction
+with the saved model identical, all 30 report score lines identical, seeded
+3-epoch training gives the same `thermal_last.pt` hash as before
+(`a6c2b4f3...`), saved checkpoints untouched. `test_thermal_arch`,
+`test_readiness_eval`, `test_models`, `test_arch_sweep` pass.
+
+**Model trained:** U-Net, `--inputs power --seed 0 --epochs 200`, batch 8,
+the script's random split (21 train, 4 validation, 5 test; seed 42), best
+validation epoch 107. Epochs fixed at 200 (the experiment's) before
+training. One run.
+
+**Comparison** (`compare_thermal_report.py`; every prediction rescaled per
+design; median MSE x 1000; blur width 8 chosen on the 21 training designs).
+
+| designs | saved model | new model | blur |
+|---|---|---|---|
+| 5 never used (test) | 54.5 | 1.8 | 4.6 |
+| 4 validation | 29.3 | 4.0 | 3.8 |
+| 21 training | 21.3 | 0.8 | 2.4 |
+| all 30 | 22.9 | 1.1 | 2.7 |
+
+New is lower than the saved model on 30/30. Against the blur: 3/5 never-used
+designs (blur lower on nangate45/tinyRocket 2.2 vs 3.3 and about level on
+sky130hs/ibex, 1.10 vs 1.12), 25/30 overall, mostly training designs.
+Unrescaled medians over 30: saved 24.7, new 1.1.
+
+**Limits.** Five test designs, one seed, one split; asap7/gcd, asap7/jpeg,
+sky130hd/riscv32i and sky130hs/ibex have same-family designs on other PDKs
+that may be in training. Which designs the saved model trained on is
+unknown. The new model differs from the saved one in inputs, blurs, epochs
+and seed, so this page does not isolate the map. The held-out experiment
+above remains the better evidence about network vs blur, including its
+native/coarse grid split.
+
 ### 2026-11-30 (report) — Power-map report rewritten to be readable
 
 The HTML from `power_input_eval.py --stage analyze` now opens with short

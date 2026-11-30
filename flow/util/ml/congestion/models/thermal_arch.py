@@ -104,6 +104,7 @@ def load_thermal_model(
             "arch": resolved_arch,
             "arch_kwargs": arch_kwargs,
             "in_channels": in_channels,
+            "inputs": sidecar.get("inputs", "raw"),
             "source": "sidecar",
         }
     else:
@@ -116,6 +117,7 @@ def load_thermal_model(
             "arch": resolved_arch,
             "arch_kwargs": arch_kwargs,
             "in_channels": in_channels,
+            "inputs": "raw",
             "source": "default",
         }
 

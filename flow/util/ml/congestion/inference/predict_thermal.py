@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "training"))
 
 from thermal_dataset import BLUR_SIGMA
 from thermal_arch import ARCH_CHOICES, load_thermal_model, thermal_heatmap
+from thermal_inputs import load_power_estimate, power_input, power_path
 
 
 def _parse_args():
@@ -72,6 +73,12 @@ def _parse_args():
         type=int,
         default=None,
         help="base_features used when training (default: resolved from the checkpoint's sidecar, else 32)",
+    )
+    ap.add_argument(
+        "--power",
+        default=None,
+        help="Power estimate .npz, for models trained with --inputs power "
+        "(default: found beside --features, or made from --odb)",
     )
     ap.add_argument(
         "--grid",
@@ -114,6 +121,25 @@ def _extract_features_from_odb(odb_path: str, grid: int) -> str:
     return host_out
 
 
+def _extract_power_from_odb(odb_path: str) -> str:
+    """Run extract_power_estimate.py inside docker_shell and return path to temp npz."""
+    name = os.path.basename(tempfile.mktemp(suffix="_power_estimate.npz"))
+    cmd = [
+        "util/docker_shell",
+        "openroad",
+        "-python",
+        "/work/util/ml/congestion/data_collection/extract_power_estimate.py",
+        "--odb",
+        odb_path,
+        "--out",
+        f"/work/{name}",
+    ]
+    result = subprocess.run(cmd, capture_output=False, stdin=subprocess.DEVNULL)
+    if result.returncode != 0 or not os.path.exists(name):
+        raise RuntimeError(f"Power estimate extraction from {odb_path} failed.")
+    return name
+
+
 def load_features(features_path: str) -> torch.Tensor:
     """Load *_features.npz and return a (1, 5, H, W) tensor.
 
@@ -153,7 +179,19 @@ def predict(args):
         feat_path = _extract_features_from_odb(args.odb, args.grid)
         tmp_feat = feat_path
 
-    x = load_features(feat_path).to(device)
+    x = load_features(feat_path)
+    if resolved["inputs"] == "power":
+        tmp_power = None
+        if args.power:
+            estimate_path = args.power
+        elif args.odb:
+            estimate_path = tmp_power = _extract_power_from_odb(args.odb)
+        else:
+            estimate_path = power_path(feat_path)
+        x = torch.from_numpy(power_input(x[0].numpy(), load_power_estimate(estimate_path))).unsqueeze(0)
+        if tmp_power:
+            os.remove(tmp_power)
+    x = x.to(device)
 
     with torch.no_grad():
         out = thermal_heatmap(model, x)

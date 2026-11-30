@@ -36,6 +36,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
 from thermal_dataset import ThermalDataset, split_thermal_dataset
 from thermal_arch import ARCH_CHOICES, DEFAULT_ARCH_KWARGS, build_thermal_model, thermal_heatmap, write_sidecar
+from thermal_inputs import INPUT_MODES, PowerThermalDataset, in_channels
+
+_DEFAULT_CHECKPOINT_DIR = "util/ml/congestion/checkpoints"
 
 # 5-point discrete Laplacian stencil, shared across calls.
 _LAPLACIAN_KERNEL = torch.tensor(
@@ -167,7 +170,20 @@ def train(args):
     if args.laplacian_weight > 0.0:
         print(f"Laplacian smoothness penalty: λ={args.laplacian_weight}")
 
-    dataset = ThermalDataset(args.data_dir, augment=True)
+    if args.checkpoint_dir is None:
+        args.checkpoint_dir = _DEFAULT_CHECKPOINT_DIR
+        if args.inputs == "power":
+            args.checkpoint_dir = os.path.join(_DEFAULT_CHECKPOINT_DIR, "power")
+    elif args.inputs == "power" and os.path.realpath(args.checkpoint_dir) == os.path.realpath(
+        _DEFAULT_CHECKPOINT_DIR
+    ):
+        raise SystemExit(
+            "--inputs power will not write into the default checkpoint directory, "
+            "because that would overwrite the standard model. Pick another directory."
+        )
+
+    dataset_cls = PowerThermalDataset if args.inputs == "power" else ThermalDataset
+    dataset = dataset_cls(args.data_dir, augment=True)
     print(f"Dataset: {len(dataset)} samples")
     print(
         f"  Per-sample T range: {dataset.t_min:.1f}°C – {dataset.t_max:.1f}°C  "
@@ -201,7 +217,8 @@ def train(args):
     # in_channels=5: cell, macro, pin, fanout + Gaussian-blurred cell density
     # (pre-diffused channel approximates lateral thermal spreading).
     arch_kwargs = DEFAULT_ARCH_KWARGS[args.arch]
-    model = build_thermal_model(args.arch, in_channels=5, **arch_kwargs).to(device)
+    n_channels = in_channels(args.inputs)
+    model = build_thermal_model(args.arch, in_channels=n_channels, **arch_kwargs).to(device)
 
     os.makedirs(args.checkpoint_dir, exist_ok=True)
 
@@ -234,7 +251,8 @@ def train(args):
     meta = {
         "arch": args.arch,
         "arch_kwargs": arch_kwargs,
-        "in_channels": 5,
+        "in_channels": n_channels,
+        "inputs": args.inputs,
         "epochs": args.epochs,
         "batch_size": args.batch_size,
         "lr": args.lr,
@@ -264,7 +282,17 @@ def main():
         default="util/ml/congestion/data",
         help="Directory containing *_features.npz and *_thermal_labels.npz",
     )
-    ap.add_argument("--checkpoint-dir", default="util/ml/congestion/checkpoints")
+    ap.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Default: util/ml/congestion/checkpoints, or its power/ subfolder with --inputs power",
+    )
+    ap.add_argument(
+        "--inputs",
+        choices=INPUT_MODES,
+        default="raw",
+        help="Model inputs (default: raw). 'power' adds the placement-based power estimate",
+    )
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--lr", type=float, default=1e-3)

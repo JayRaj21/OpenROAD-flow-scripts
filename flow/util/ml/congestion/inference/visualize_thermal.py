@@ -29,6 +29,8 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "models"))
 from thermal_arch import ARCH_CHOICES, load_thermal_model, thermal_heatmap
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "training"))
+from thermal_inputs import load_power_estimate, power_input, power_path
 
 
 def _parse_args():
@@ -91,7 +93,7 @@ def _platform(label):
     return "sky130hd"
 
 
-def collect(data_dir, model, device):
+def collect(data_dir, model, device, inputs="raw"):
     thermal_files = glob.glob(os.path.join(data_dir, "*_thermal_labels.npz"))
     labels = sorted(
         os.path.basename(p).replace("_thermal_labels.npz", "") for p in thermal_files
@@ -119,6 +121,8 @@ def collect(data_dir, model, device):
                 blurred,
             ]
         ).astype(np.float32)
+        if inputs == "power":
+            x = power_input(x, load_power_estimate(power_path(feat_path)))
         x_t = torch.from_numpy(x).unsqueeze(0).to(device)
 
         t = np.load(therm_path)["thermal_map"].astype(np.float32)
@@ -299,7 +303,7 @@ def main():
     )
     print(f"Loaded: {args.checkpoint}  (arch={resolved['arch']})")
 
-    rows = collect(args.data_dir, model, device)
+    rows = collect(args.data_dir, model, device, resolved["inputs"])
     if not rows:
         print("No paired designs found — check --data-dir.")
         return
