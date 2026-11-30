@@ -5,8 +5,9 @@ Every significant change, decision, and planned next step is recorded here so th
 be resumed from a cold start without losing context. Update it after every working session.
 
 **Resuming? Read the Changelog entry "2026-11-30 — Start here", then the newer
-"2026-11-30 (later)" entry above it, which corrects one of its next steps.** The
-project overview and "Planned Next Steps" sections are out of date.
+entries above it: "2026-11-30 (later)" corrects one of its next steps and
+"2026-12-01" gives the latest result.** The project overview and "Planned Next
+Steps" sections are out of date.
 
 ---
 
@@ -92,6 +93,105 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-12-01 — Power-estimate input experiment, result: the map helps every network a lot, and a blur of the map does about as well with no training
+
+`training/power_input_eval.py`; design and rules in the entry below, written
+before any training. **No independent reviewer checked this run.** Gates:
+G-repro PASS (power map rebuilt from each `3_place.odb` equals the stored
+one for 30/30 designs, maximum relative difference 0.0, so it needs only the
+placement); G-V1 PASS (36/36 stored V1 values reproduced bit-for-bit). 180
+new training runs. M = median over 30 designs of held-out MSE (5-seed mean),
+unscaled / per-design rescaled.
+
+| network | without map | with map |
+|---|---|---|
+| unet32 V1 -> V1P | 0.0221 / 0.0171 | 0.0087 / 0.0082 |
+| unet32 V2 -> V2P | 0.0146 / 0.0147 | **0.0026 / 0.0022** |
+| fno V1 -> V1P | 0.0223 / 0.0201 | 0.0123 / 0.0121 |
+| fno V2 -> V2P | 0.0186 / 0.0167 | 0.0037 / 0.0042 |
+
+Free or linear predictors with the same map: `pblur_sel` P1 0.0027 (sigma 8
+chosen in all 9 folds), P1+A 0.0027, `ridge_power` P1 0.0027. For reference
+`ridge_mm` P1 without the map is 0.0127.
+
+**Q1, does the map help? Yes, all four** (unscaled, Holm m=4, each adjusted
+p < 0.00001, lower in 9/9 families): unet32 V1P 28/30 designs, V2P 29/30;
+fno V1P 26/30, V2P 30/30. Median Spearman rises in every case.
+
+**Q2, do the networks beat simpler methods given the same map? Not shown.**
+(rescaled, Holm m=8)
+- With the map but no precomputed blurs (V1P), both networks are **worse**
+  than the blur and than `ridge_power` (unet32 lower on 8/30 and 7/30; fno on
+  3/30 and 4/30).
+- With the blurs (V2P), neither network is shown to differ from either:
+  unet32 vs blur lower on 19/30 (median change -0.0008, adj. p 0.22), vs
+  ridge 17/30 (adj. p 0.23); fno 14/30 and 15/30 (adj. p 1.0). unet32 V2P has
+  the lowest median here, but that is not a demonstrated advantage, and "not
+  shown to differ" is not "equal" (30 non-independent designs).
+
+**Reading.**
+- The networks did not learn the blur well from the sharp map alone (V1P);
+  they needed it precomputed (V2P).
+- On these labels a Gaussian blur of the placement-based power estimate,
+  rescaled per design, needs no training (only sigma, chosen on training
+  designs) and no network is shown to beat it.
+- This is expected: the label is HotSpot applied to this same map, and
+  steady-state heat spreading is close to a smoothing of the source. The
+  gain shows the methods can reproduce HotSpot from HotSpot's input. It says
+  nothing about accuracy against real switching power or silicon.
+- All of this is the relative per-design pattern; nothing predicts absolute
+  temperature.
+
+**Not changed.** Production training and prediction still use raw five-channel
+inputs and no power map. IR-drop was not part of this experiment. FNO vs
+U-Net was not tested here.
+
+**What this suggests next.** A larger network is unlikely to be the useful
+direction on these labels. Either ship the blur as the fast estimate (and say
+what it approximates), or make the labels carry something a blur cannot
+capture first (power from a real power analysis, a stated package model) and
+then ask whether a learned model is needed.
+
+### 2026-11-30 (latest) — Power-estimate input experiment, pre-registration (written before results)
+
+**Question.** Does giving the thermal networks the placement-based power
+estimate (`power_grid`, see the entry below) as an input help, and do they
+then beat free or linear predictors that get the same map? Thermal only:
+the map is HotSpot's input and is not what PDNSim uses for IR-drop. Run
+without an independent reviewer.
+
+**Design.** `training/power_input_eval.py`. Variants: V1P = V1 (per-design
+min-max inputs) plus the min-max power map (6 channels); V2P = V2 plus the
+min-max power map and its min-max blurs at sigma 1, 2, 4, 8 (26 channels).
+Archs `unet32`, `fno`; seeds 0-4; the 9 family folds; bake-off recipe (200
+epochs). V1 and V2 are the stored runs of the input-normalisation
+experiment. Free comparators using the same map: `pblur_sel` (max-normalised
+Gaussian blur of the power map, sigma chosen on training designs from
+{1,2,4,8,12,16}, then per-design min-max, P1), the same with a global affine
+fit on training designs (`P1+A`, descriptive, two fitted parameters), and
+`ridge_power` (ridge, alpha 1, on `ridge_mm`'s 20 features plus min-max
+multi-scale power features at sigma 0,1,2,4,8).
+
+**Gates, before training counts.** G-repro: the power map recomputed from
+each design's `3_place.odb` with the extractor's own `build_power_grid`
+(same grid choice and upsampling) must match the stored `power_grid` for all
+30 designs (relative tolerance 1e-5), showing it needs only the placement.
+G-V1: V1 through the new code path must reproduce the stored V1 unscaled
+`heldout_mse` bit-for-bit (folds ibex and gcd, seeds 0 and 1, both archs).
+
+**Rules** (per design: mean over 5 seeds; `arch_sweep._verdict`, Holm).
+- Q1, does the map help? Each of {unet32, fno} x {V1P vs V1, V2P vs V2},
+  unscaled output (P0), Holm m=4: "helps" if Better, "hurts" if Worse, else
+  "no demonstrated effect".
+- Q2, do the networks beat free or linear predictors given the same map?
+  Each of the four power-fed networks at P1 vs `pblur_sel|P1` and vs
+  `ridge_power|P1`, Holm m=8: "network better", "network worse", or "not
+  shown to differ". The last is not a match: power with 30 non-independent
+  designs is limited.
+A null or negative result is an acceptable outcome. The target is HotSpot
+applied to this same map, so a large gain would show the networks can use
+HotSpot's input, not that they predict silicon heating better.
 
 ### 2026-11-30 (later) — Electromigration (Black's equation) feasibility checks, and a CORRECTION: HotSpot's power input is computable from placement
 
