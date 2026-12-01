@@ -94,6 +94,52 @@ flow/ml/
 
 ## Changelog
 
+### 2026-11-30 (family test result) — DO NOT make the power U-Net the default: it fails both parts of the rule
+
+`training/family_holdout_eval.py`; rule committed beforehand (`d5f448048`).
+**Not independently reviewed.** G-repro PASS: with no family removed, seed 0
+gave weights identical to the shipped power checkpoint. 45 runs; the code
+asserts no held-out design enters train or validation.
+
+Median MSE x1000, every prediction rescaled per design:
+
+| designs | power U-Net | blur | linear |
+|---|---|---|---|
+| all 30 | 3.9 | 2.7 | 2.7 |
+| full grid (14) | 3.1 | 1.6 | 1.4 |
+| coarse grid (16) | 6.1 | 6.3 | 7.9 |
+| all but asap7_gcd (29) | 3.8 | 2.4 | 2.7 |
+
+- **R1 fails.** vs blur: Indistinguishable, network lower on 9/30 designs and
+  2/9 families, adj. p 0.20. vs linear: Indistinguishable, 8/30, 3/9, adj.
+  p 0.20. Not shown to differ, and numerically worse than both.
+- **R2 fails.** On the full grid the network's 3.05 exceeds 1.25 x the
+  blur's 1.62. It passes on the coarse grid (6.10 vs 6.30).
+- Seed medians over all 30: 4.55, 3.88, 3.70, 2.67, 3.69. Seed choice moves
+  the result a lot; the best seed only matches the blur.
+- By family, the network's median error is above the blur's in all nine (the
+  "2/9" in R1 counts family *mean* differences, where it is lower in two).
+  The linear model is best on several families but much worse on gcd (12.1 vs blur 7.6)
+  and tinyRocket (8.5 vs 2.2). Blur widths: 8 in every family.
+- The integration comparison (1.8 on 5 designs, 4 with relatives in
+  training, one seed) overstated how well this model does on unfamiliar
+  circuits.
+- For context only, not the same recipe or scoring: the stored raw-input
+  U-Net family holdout (100 epochs, unscaled) is 36.8, against 4.5 for this
+  network unscaled. This is consistent with the earlier controls showing that
+  power inputs help a U-Net a great deal; they do not make it beat the simple
+  methods here.
+
+**Outcome under the rule:** do not make it the default candidate. For the
+quick HotSpot estimate, choose among the simpler methods. By grid group the
+linear model's median is lowest on the full grid (1.4 vs blur 1.6) and the
+blur's on the coarse grid (6.3 vs 7.9); over all designs they are about
+equal. The blur is suggested as the single choice because it has one setting
+and avoids the linear model's large misses; that choice between the two was
+not itself tested. Current production defaults are unchanged. All limits in
+the pre-registration apply, including that the network's design was chosen
+after seeing earlier results on these designs.
+
 ### 2026-11-30 (family test) — Leave-one-circuit-family-out test of the power U-Net, pre-registration (committed before any held-out training)
 
 **Question.** Is the opt-in power-input U-Net, trained the way
