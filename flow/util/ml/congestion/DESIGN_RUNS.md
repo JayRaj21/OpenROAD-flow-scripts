@@ -93,6 +93,35 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-01 — Electromigration ranking v1, plan and acceptance checks (written before building)
+
+**What.** A relative electromigration (EM) ranking of power-grid (VDD)
+segments, `reliability/em_ranking.py` with `reliability/extract_em_segments.py`.
+Per segment: current from PDNSim (`analyze_power_grid -enable_em`), cross
+section from the routed database (wire rectangle width x metal thickness
+from the tech LEF; via cut count x cut area), current density J, then a
+Black's-equation relative lifetime ~ J^-n exp(Ea/kT) against the median
+wire. First platform nangate45 (its tech LEF has thickness), designs gcd and
+one larger one. It is a ranking, not a lifetime prediction, not signoff; no
+allowed-current limits are used; ground (VSS), signal and clock nets are not
+covered. It does not change any thermal prediction.
+
+**Assumptions stated now.** PDNSim's default bump pattern supplies power
+(no real pad or bump layout); loads come from its own power report with
+default activity; temperature is an assumed base (105 C) plus an assumed
+spread times the HotSpot label's relative pattern, because the labels'
+absolute temperatures are not usable; n in {1, 2}, Ea in {0.7, 0.9, 1.1} eV
+are textbook values, not foundry data.
+
+**Acceptance checks.** (1) At least 99% of nonzero-current segments are
+matched to a database shape. (2) Current conservation: the sum of via
+currents between each pair of adjacent layers equals the total supply
+current (power / voltage) within 1%. (3) One segment's J worked out by hand
+from the raw files equals the tool's value. (4) Unit tests on synthetic
+cases. If (2) fails, the current data are not trusted and that is reported.
+
+**Not independently reviewed unless stated later.**
+
 ### 2026-11-30 — Current state (supersedes the older "Start here" entry)
 
 **Branch:** `thermal-solver`, pushed to `origin`.
