@@ -4,10 +4,9 @@ This file is the **canonical development log** for the ML work on the `congestio
 Every significant change, decision, and planned next step is recorded here so the project can
 be resumed from a cold start without losing context. Update it after every working session.
 
-**Resuming? Read the Changelog entry "2026-11-30 — Start here", then the newer
-entries above it: "2026-11-30 (later)" corrects one of its next steps, and
-"2026-11-30 (review)" gives the latest result as corrected by review.** The
-project overview and "Planned Next Steps" sections are out of date.
+**Resuming? Read the newest Changelog entry, "2026-11-30 — Current state".** The
+older "Start here" entry, the project overview and the "Planned Next Steps"
+section are out of date.
 
 ---
 
@@ -93,6 +92,68 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-11-30 — Current state (supersedes the older "Start here" entry)
+
+**Branch:** `thermal-solver`, pushed to `origin`.
+
+**Missed entry.** `38e911488`: `.gitignore` now ignores the whole
+`flow/util/ml/congestion/checkpoints/` folder. The old `*.pt` / `*.pt.json`
+rules did not cover the new `checkpoints/power/` subfolder.
+
+**Where things stand.**
+- Default training and prediction are unchanged: U-Net on the five raw
+  inputs. Its saved checkpoint has no training record.
+- Power inputs are opt-in (`train_thermal.py --inputs power`). A trained one
+  is in `checkpoints/power/` (not in git).
+- Family-by-family test: **do not make the power U-Net the default.** The
+  blur of the power estimate is suggested as the quick HotSpot estimate (the
+  choice between blur and linear was not tested, and no blur predictor has
+  been added to the production scripts). That test is **not** independently
+  reviewed.
+- The labels are HotSpot fed a placement-based power estimate (cell area
+  weighted by cell type). No result here says anything about real chip
+  heating or absolute temperature.
+
+**Do not quote** (superseded): "the thermal U-Net ties blur", "FNO beats
+blur", "IR-drop models beat blur decisively on error", "FNO beats the U-Net"
+without qualification, "`power_grid` is not available at inference", and the
+integration result on 5 designs as evidence about unfamiliar circuits.
+
+**Next steps, none started.**
+- Proposed: check on one design that OpenROAD can give per-cell power from a
+  power analysis (not yet verified), as the first step to more realistic
+  labels with a documented package model; then retest whether a network is
+  needed.
+- Optional: independent review of the family-by-family test.
+- Possible separate feature: relative electromigration ranking of power-grid
+  segments by current density ("2026-11-30 (later)" entry).
+- XGBoost arm never run (not installed).
+
+**Known open issues.** `visualize_thermal.py` labels gf180, ihp-sg13g2 and
+sky130hs as sky130hd in its filter. The power-input cache is rebuilt every
+epoch (speed only). `--odb` runs can leave a root-owned `__pycache__` in
+`data_collection/`. `predict_thermal.py --odb` with a power model was
+confirmed by the reviewer **before** the temporary-file cleanup change and
+has not been rerun since. `extract_features.py` and `run_thermal_demo.sh` do
+not create power estimates. No unit tests for the extractor, the report
+scripts or the `--odb` path.
+
+**Running it (from `flow/`).**
+- Demo: `bash util/ml/congestion/run_thermal_demo.sh` (**overwrites**
+  `checkpoints/thermal_best.pt`).
+- Power estimates: `python3
+  util/ml/congestion/data_collection/extract_power_estimate.py --backfill`
+  (needs Docker).
+- Predict / report: `inference/predict_thermal.py`,
+  `inference/visualize_thermal.py` with `--checkpoint`;
+  `inference/compare_thermal_report.py` for the side-by-side page.
+- Family test: `training/family_holdout_eval.py --stage gate|train|analyze`
+  (finished runs are skipped).
+- Tests: each `tests/test_*.py` runs directly with `python3`.
+
+**Not in git:** `data/*.npz` (including power estimates), `experiments/`
+(results and HTML reports) and `checkpoints/`.
 
 ### 2026-11-30 (family test result) — DO NOT make the power U-Net the default: it fails both parts of the rule
 
