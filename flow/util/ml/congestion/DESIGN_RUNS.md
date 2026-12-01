@@ -94,6 +94,58 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration ranking, first pass of additions: plan and acceptance checks (written before building)
+
+**Scope.** (1) The ground network (VSS) with the same analysis; (2) a
+switching-activity rerun with a small comparison tool
+(`reliability/em_compare.py`); (3) nangate45 `swerv`, a larger design; (4) an
+independent review of the whole code including the last round of fixes. Done
+through the plan, build, validate pipeline. Still not lifetimes, not signoff.
+
+**Facts found in planning that change how it must be built.** The extractor
+writes a 1.1 V setting for any net, which is wrong for ground (0 V). Its
+default output folder has no net in its name and deletes old files first, so a
+default VSS run would delete the VDD results; the build must add a net suffix
+and a guard that refuses to overwrite a run of a different net. On gcd the
+VSS grid differs from the VDD grid (VDD: one metal4 strap, no metal7; VSS:
+three metal7 straps and two metal4), so VDD/VSS differences on gcd come from
+layout, not only current direction. swerv has no memory macros, uses the
+platform power grid, and its die is 481.8 um; our matcher loops over all rows
+times all shapes and may be slow. For ground, "total power / supply voltage"
+cannot be used (0 V); the conservation check A2 will use VDD's total current
+(power / 1.1 V), because the return current equals the supply current.
+
+**Probes first (decide the rest).** P1: whether OpenROAD's analysis runs on
+VSS, with the voltage setting omitted, 0 V and 1.1 V, choosing the variant
+whose via sums match power / 1.1 V within 1%. P2: whether an explicit
+`set_power_activity` reproduces the default total power (1e-6) and whether
+scaling it changes PDNSim's own currents (not only the power report). P3:
+swerv runtime, supply model and bump size. If a probe fails, that item is
+reported as not possible, not adapted around.
+
+**Acceptance checks** (a failure is written down, not adjusted away).
+- R: VDD results of gcd and ibex unchanged (em.rpt byte-identical; worst
+  wire/via J gcd w9 1.2986 / v26 2.4347, ibex w60 1.8081 / v242 2.8245; A2
+  0.9997 / 0.9998).
+- V1: VSS extraction runs and the net type is ground. V2: VSS total power
+  within 0.1% of VDD's. V3: via current matched at least 99% with no
+  duplicates. V4: A2 within 1% per layer pair against power / 1.1 V. V5: no
+  sentence in a VSS, scaled or swerv report is wrong for that run.
+- S1: the explicit default activity reproduces the default total power within
+  1e-6. S2: PDNSim's total power and em.rpt currents change at 0.5x and 2x.
+  S3 (measurement, not pass or fail): current ratio, Spearman, worst-10%
+  overlap and whether the worst unit changes, per class; if the current
+  ratio is within 2% of the scale the loads scaled uniformly and the result
+  only shows the ranking is unchanged under uniform scaling. It does not
+  stand for real workload activity.
+- W (swerv): A1a and A2 at the same thresholds; report unmatched rows,
+  runtime, memory, bump size, and check the supply sentence against the data.
+  A failed check marks swerv as not trusted.
+- Only `reliability/`, `tests/test_em_ranking.py` and a new
+  `tests/test_em_compare.py` change; thermal tests (8 and 13) still pass.
+
+**Not independently reviewed unless stated later.**
+
 ### 2026-12-01 (result) — Electromigration ranking v1: built, reviewed twice; a relative ranking only, with stated limits
 
 Built with the plan, build, validate pipeline: one planning call, one build,
