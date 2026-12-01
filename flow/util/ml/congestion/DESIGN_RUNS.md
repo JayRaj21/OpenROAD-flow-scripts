@@ -4,9 +4,10 @@ This file is the **canonical development log** for the ML work on the `congestio
 Every significant change, decision, and planned next step is recorded here so the project can
 be resumed from a cold start without losing context. Update it after every working session.
 
-**Resuming? Read the newest Changelog entry, "2026-11-30 — Current state".** The
-older "Start here" entry, the project overview and the "Planned Next Steps"
-section are out of date.
+**Resuming? Read the Changelog entry "2026-11-30 — Current state", then the newer
+"2026-12-01 (result)" entry (electromigration ranking), which is added work, not a
+change to the thermal results.** The older "Start here" entry, the project overview
+and the "Planned Next Steps" section are out of date.
 
 ---
 
@@ -92,6 +93,123 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-12-01 (result) — Electromigration ranking v1: built, reviewed twice; a relative ranking only, with stated limits
+
+Built with the plan, build, validate pipeline: one planning call, one build,
+two independent reviews and two correction rounds (the maximum). The final
+round of fixes was checked by me (tests, regenerated numbers, generated
+text) but not by a third reviewer. Commands, from `flow/`:
+`python3 util/ml/congestion/reliability/extract_em_segments.py --design nangate45/gcd`
+(Docker; nangate45 only), then
+`python3 util/ml/congestion/reliability/em_ranking.py --dir util/ml/congestion/experiments/em/nangate45_gcd_base`
+(writes `report.html` and `ranking.json`). Tests: `tests/test_em_ranking.py`
+(57), plus `test_thermal_inputs.py` (8) and `test_thermal_arch.py` (13) as
+regression checks. Nothing here touches the thermal models.
+
+**What it does.** For VDD, from PDNSim currents (`analyze_power_grid
+-enable_em`, run with the design's own clock constraints `6_final.sdc`) and
+the routed database: current density J (MA/cm^2) for every power-grid wire
+piece (width across the current x metal thickness from the tech LEF) and via
+(cut count x cut area); ranks wires per rectangle (weakest piece) and vias
+per instance; Black's-equation lifetime ratios relative to the first unit to
+fail, at a base 105 C plus an assumed spread (0, 5, 10, 20, 40 C) times the
+HotSpot label's relative pattern, Ea 0.7/0.9/1.1 eV, n 1 and 2; sensitivity
+of the ranking (Spearman, overlap of the worst 10%, whether the worst unit
+changes). A plain-language report with a die map. Wires and vias are never
+compared on lifetime.
+
+**Results (with the clock constraints loaded).**
+
+| | gcd (36.7 um die) | ibex (240 um die) |
+|---|---|---|
+| Total power / supply current | 3.41 mW / 3.100 mA | 31.7 mW / 28.82 mA |
+| Via current matched (A1a) | 100%, 0 duplicates | 100%, 0 duplicates |
+| Via-pair current conservation (A2) | 0.9997 on 3 pairs | 0.9998 on 6 pairs |
+| Ranked wires / vias | 12 / 36 | 89 / 1116 |
+| Layer with no current | metal4 | metal7 |
+| Worst wire J | 1.299 (metal1, 17.00, 11.20) | 1.808 (metal1, 198.81, 103.60) |
+| Worst via J | 2.435 (3-via stack at 17.14, 11.20) | 2.824 (3-via stack at 199.14, 103.60) |
+| Next distinct via | 0.3% lower | not at issue at 5 C |
+| Worst wire unchanged in 24 scenarios | 17 (first change at 20 C) | 20 (20 C) |
+| Worst via unchanged in 24 scenarios | 0 (5 C) | 13 (10 C) |
+| Spearman, wires / vias (J rank vs lifetime rank) | 0.930-1.000 / 0.762-0.993 | 0.816-0.997 / 0.794-0.999 |
+| Cell-pin links in em.rpt left out | 708, 24.7% of rows | 7,292, 10.9% |
+
+Ranking order at uniform temperature is the J order for any n and Ea. The
+worst-via change at 5 C on gcd is a near tie (0.3%) between two stacks and
+the die is 36.7 um across; read it as a what-if, not a finding.
+
+**Changes forced by the data and by review, stated openly.**
+- *Plan changes.* The pre-registered reference ("the median wire") is
+  useless (median J is about 0) and was replaced by "first unit to fail". The
+  pre-registered check "at least 99% of nonzero-current segments matched" is
+  **not met** by its own definition (75.3% gcd, 89.1% ibex, because short
+  links inside cell pin metal are left out); it was replaced by A1a (via
+  current matched) and A1b (pin links vs wires), and the report prints the
+  original share as a not-met line.
+- *Matcher bugs (planner and builder).* The first matcher gave diagonal pin
+  stubs the rail's length as a width, and missed a via whose end node lay
+  0.315 um from its centre. Fixed: only axis-aligned pieces inside a grid
+  rectangle count as wires; the rest are pin links.
+- *No clock constraints (review 1).* The first run used no SDC. With it,
+  total power is 11.8x (gcd) and 4.4x (ibex) higher and gcd's worst via
+  moves; via-J rank correlation old vs new 0.89 (gcd), 0.94 (ibex).
+- *ibex supply model (review 1 and 2).* All 240 metal7 nodes are supply
+  sources in PDNSim's network (no bump pattern is reported; the design's 8
+  power pins are not sources); metal7 carries no current and is dropped; real
+  current enters through the 32 metal6-metal7 vias. My earlier statements
+  ("bump pattern assumed", "power pins used as sources") were wrong. A
+  threshold relative to total supply current (1e-9) drops numerical noise;
+  results do not change at 0.01x or 100x of it.
+- *A false alarm I raised and then withdrew.* A node-balance check on
+  `em.rpt` flagged 4.7% (gcd) and 9.1% (ibex) of rows, and I reported that
+  PDNSim's currents did not balance. The reviewer found the cause: `em.rpt`
+  omits every resistor that touches a cell power-pin node (the grid-to-pin
+  links, through which every load current leaves the grid). Solving
+  PDNSim's own netlist (`write_pg_spice`, a one-off reviewer check, not
+  repeated by the tool) reproduced every listed row of at least 1e-7 A within
+  0.07% on gcd, and within 0.009% median on ibex (8 rows near 1e-7 A differ
+  by up to 1.8%), and balanced at every node. The currents are consistent;
+  the check was removed and the report states the omission. Why PDNSim
+  omits those links is not established (its source is not in this tree).
+
+**What the numbers do and do not support.**
+- Cell-pin metal is not ranked, and may be as stressed as the headline
+  wire: in the reviewer's netlist solve the largest omitted grid-to-pin link
+  carried 0.319 mA on gcd (111% of the largest metal1 wire piece, 0.287 mA)
+  and 0.399 mA on ibex (99.9% of 0.3996 mA). Those two figures are
+  hard-coded in the report's A1b text as a reviewer's one-off check.
+- Supply is PDNSim's own model (every top-layer node on these designs), not
+  a real pad or bump layout, and where current enters shapes which pieces
+  carry the most. Loads are default switching activity, not
+  simulated activity. The temperature pattern is HotSpot output on a coarse
+  grid (gcd: 8x8 upsampled to 64x64, about 4.6 um) with an assumed base and
+  spread; the labels' absolute temperatures are not used. n and Ea are
+  textbook values. No allowed-current limits, no Blech effect, no
+  via-array crowding, VDD only (no VSS, signal or clock nets), no lifetimes
+  in years, not signoff. The worst "via" is a tied stack of three vias with
+  identical current and cut area.
+- Two designs, one platform (nangate45; other platforms' tech files are not
+  set up in the extractor).
+
+**Verification.** Independent recomputation (own scripts, no use of the
+tool's code) of totals, A2, unit counts, worst items and 10 random units per
+design, and of the temperature scenarios, matched. Hand checks: gcd via at
+(17.14, 22.4), 2.887e-5 A through 0.0147 um^2 = 0.19639 MA/cm^2 (no-SDC run);
+rail piece 3.655e-6 A through 0.0221 um^2 = 0.016538 MA/cm^2. Seven mutations
+of the code (x/y swap in temperature lookup, sign of the temperature term,
+weakest link min vs max, Spearman sign, unit factor, balance fraction, via
+position) each make at least one test fail. The unit conversion in the plan
+("1e-6 A through 0.01 um^2 = 10 MA/cm^2") was wrong; it is 0.01.
+
+**Not tested.** `main()` of both scripts and the real Docker path beyond
+manual runs; the report's HTML beyond key phrases.
+
+**Possible next steps (none started).** Have the extractor write
+`write_pg_spice` and solve the netlist so cell-pin metal and a real balance
+check come into the ranking; a third design with a bump pattern smaller than
+the die; other platforms; VSS.
 
 ### 2026-12-01 — Electromigration ranking v1, plan and acceptance checks (written before building)
 

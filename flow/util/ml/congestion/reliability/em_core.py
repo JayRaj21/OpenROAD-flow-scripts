@@ -1,0 +1,274 @@
+"""
+Current density for every power-grid segment, from the files written by
+extract_em_segments.py. Units: lengths in um, current in A, J in MA/cm^2.
+(1 A/um^2 = 100 MA/cm^2.)
+"""
+
+import csv
+import json
+import math
+import os
+import re
+
+import numpy as np
+
+A_PER_UM2_TO_MA_PER_CM2 = 100.0
+BOLTZMANN_EV = 8.617333e-5
+KELVIN = 273.15
+MIN_ZERO_CURRENT_A = 1e-15
+ZERO_CURRENT_RELATIVE = 1e-9
+PIN_LAYER = "metal1"
+HOTSPOT_MIN_CELL_UM = 5.0
+HOTSPOT_MIN_GRID = 8
+AXIS_TOLERANCE_UM = 1e-6
+ENDPOINT_TOLERANCE_UM = 0.001
+VIA_TOLERANCE_UM = 0.3
+
+
+def parse_thickness(lef_path: str) -> dict:
+    """Metal layer name -> thickness (um) from a tech LEF."""
+    out, layer = {}, None
+    with open(lef_path) as f:
+        for line in f:
+            m = re.match(r"\s*LAYER\s+(\S+)", line)
+            if m:
+                layer = m.group(1)
+                continue
+            m = re.match(r"\s*THICKNESS\s+([0-9.eE+-]+)", line)
+            if m and layer:
+                out[layer] = float(m.group(1))
+    return out
+
+
+def load_em_rows(path: str) -> list:
+    rows = []
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            rows.append(
+                {
+                    "layer0": r["Node0 Layer"], "x0": float(r["Node0 X location"]), "y0": float(r["Node0 Y location"]),
+                    "layer1": r["Node1 Layer"], "x1": float(r["Node1 X location"]), "y1": float(r["Node1 Y location"]),
+                    "current_a": abs(float(r["Current"])),
+                }
+            )
+    return rows
+
+
+def zero_current_threshold(total_a: float) -> float:
+    """Rows below this are solver noise: 1e-9 of the total supply current, never below 1e-15 A."""
+    return max(MIN_ZERO_CURRENT_A, ZERO_CURRENT_RELATIVE * total_a)
+
+
+def hotspot_grid(die: list, target: int) -> int:
+    """HotSpot grid size used for the thermal label; same rule as extract_thermal_labels._adaptive_hotspot_grid."""
+    min_dim_um = min(die[2] - die[0], die[3] - die[1])
+    return min(target, max(HOTSPOT_MIN_GRID, int(min_dim_um / HOTSPOT_MIN_CELL_UM)))
+
+
+def _grid_wire(row: dict, wires_by_layer: dict):
+    """(rectangle index, width) of the grid rectangle this row runs along, or None for a pin connection."""
+    dx, dy = row["x1"] - row["x0"], row["y1"] - row["y0"]
+    horizontal = abs(dy) < AXIS_TOLERANCE_UM and abs(dx) >= AXIS_TOLERANCE_UM
+    vertical = abs(dx) < AXIS_TOLERANCE_UM and abs(dy) >= AXIS_TOLERANCE_UM
+    if not (horizontal or vertical):
+        return None
+    t = ENDPOINT_TOLERANCE_UM
+    best = None
+    for idx, x0, y0, x1, y1 in wires_by_layer.get(row["layer0"], ()):
+        if (x1 - x0 >= y1 - y0) != horizontal:
+            continue
+        if not all(x0 - t <= x <= x1 + t and y0 - t <= y <= y1 + t for x, y in ((row["x0"], row["y0"]), (row["x1"], row["y1"]))):
+            continue
+        width = min(x1 - x0, y1 - y0)
+        if best is None or width < best[1]:
+            best = (idx, width)
+    return best
+
+
+def _via_match(row: dict, vias: list):
+    pair = sorted([row["layer0"], row["layer1"]])
+    best, best_d = None, VIA_TOLERANCE_UM
+    for i, v in enumerate(vias):
+        if sorted(v["metals"]) != pair:
+            continue
+        d = min(math.hypot(v["x"] - row["x0"], v["y"] - row["y0"]), math.hypot(v["x"] - row["x1"], v["y"] - row["y1"]))
+        if d <= best_d:
+            best, best_d = i, d
+    return best
+
+
+def _wires_by_layer(wires: list) -> dict:
+    out = {}
+    for idx, (layer, x0, y0, x1, y1) in enumerate(wires):
+        out.setdefault(layer, []).append((idx, x0, y0, x1, y1))
+    return out
+
+
+def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = MIN_ZERO_CURRENT_A) -> dict:
+    """Split rows into grid-wire and via segments, pin connections and unmatched rows.
+
+    Rows at or below zero_a are dropped from the lists but grid rows are counted in grid_rows. Wire segments sit at the
+    row midpoint, via segments at the via instance.
+    """
+    by_layer = _wires_by_layer(geometry["wires"])
+    segments, pins, unmatched, duplicates = [], [], [], []
+    grid_rows = {}
+    claimed = set()
+    for r in rows:
+        nonzero = r["current_a"] > zero_a
+        mx, my = (r["x0"] + r["x1"]) / 2, (r["y0"] + r["y1"]) / 2
+        if r["layer0"] == r["layer1"]:
+            hit = _grid_wire(r, by_layer)
+            if hit is None:
+                if nonzero:
+                    pins.append(r)
+                continue
+            counts = grid_rows.setdefault(r["layer0"], {"total": 0, "nonzero": 0})
+            counts["total"] += 1
+            counts["nonzero"] += nonzero
+            if not nonzero:
+                continue
+            idx, width = hit
+            t = thickness.get(r["layer0"])
+            if t is None:
+                unmatched.append(r)
+                continue
+            area, kind, name, unit = width * t, "wire", r["layer0"], f"w{idx}"
+        else:
+            if not nonzero:
+                continue
+            idx = _via_match(r, geometry["vias"])
+            if idx is None or geometry["vias"][idx]["cut_area_um2"] <= 0:
+                unmatched.append(r)
+                continue
+            if idx in claimed:
+                duplicates.append(r)
+                continue
+            claimed.add(idx)
+            area, kind, width = geometry["vias"][idx]["cut_area_um2"], "via", None
+            mx, my = geometry["vias"][idx]["x"], geometry["vias"][idx]["y"]
+            name, unit = "-".join(sorted([r["layer0"], r["layer1"]])), f"v{idx}"
+        segments.append(
+            {"unit": unit, "kind": kind, "layer": name, "x": mx, "y": my, "x0": r["x0"], "y0": r["y0"], "x1": r["x1"],
+             "y1": r["y1"], "length_um": math.hypot(r["x1"] - r["x0"], r["y1"] - r["y0"]), "width_um": width,
+             "current_a": r["current_a"], "area_um2": area, "j_ma_cm2": r["current_a"] / area * A_PER_UM2_TO_MA_PER_CM2}
+        )
+    return {"segments": segments, "pin_connections": pins, "unmatched": unmatched, "duplicate_via_rows": duplicates,
+            "grid_rows": grid_rows}
+
+
+def total_supply_current(ir_report_path: str) -> float:
+    """Total power / supply voltage from PDNSim's own report."""
+    with open(ir_report_path) as f:
+        text = f.read()
+    power = float(re.search(r"Total power\s*:\s*([0-9.eE+-]+)", text).group(1))
+    volts = float(re.search(r"Supply voltage\s*:\s*([0-9.eE+-]+)", text).group(1))
+    return power / volts
+
+
+def current_conservation(rows: list, total_a: float) -> list:
+    """Sum of via currents between each pair of adjacent layers vs total supply current."""
+    sums = {}
+    for r in rows:
+        if r["layer0"] != r["layer1"]:
+            key = "-".join(sorted([r["layer0"], r["layer1"]]))
+            sums[key] = sums.get(key, 0.0) + r["current_a"]
+    return [{"pair": k, "sum_a": s, "ratio": s / total_a} for k, s in sorted(sums.items())]
+
+
+def parse_bump(ir_report_path: str):
+    """Bump pitch and size (um) from PDNSim's PSM-0073 line, or None if it is not reported."""
+    with open(ir_report_path) as f:
+        text = f.read()
+    m = re.search(
+        r"PSM-0073\][^\n]*x-pitch\s+([0-9.]+)um,\s*y-pitch\s+([0-9.]+)um,\s*and size\s+([0-9.]+)um", text
+    )
+    if not m:
+        return None
+    return {"x_pitch_um": float(m.group(1)), "y_pitch_um": float(m.group(2)), "size_um": float(m.group(3))}
+
+
+def log_life(j, t_c, n, ea_ev):
+    """ln of the lifetime up to a constant that is the same for every unit of one class."""
+    return -n * np.log(j) + ea_ev / (BOLTZMANN_EV * (np.asarray(t_c, dtype=float) + KELVIN))
+
+
+def load_pattern(npz_path: str):
+    """Thermal label scaled to 0..1, and whether it was flat (then all zeros)."""
+    t = np.asarray(np.load(npz_path)["thermal_map"], dtype=float)
+    lo, hi = t.min(), t.max()
+    if hi - lo < 1e-9:
+        return np.zeros_like(t), True
+    return (t - lo) / (hi - lo), False
+
+
+def temperature_at(xs, ys, die, pattern, t_base_c, dt_c):
+    """Temperature (C) at points: base + dt * pattern value of the 64x64 cell holding the point."""
+    h, w = pattern.shape
+    x0, y0, x1, y1 = die
+    gx = np.clip(((np.asarray(xs, dtype=float) - x0) / (x1 - x0) * w).astype(int), 0, w - 1)
+    gy = np.clip(((np.asarray(ys, dtype=float) - y0) / (y1 - y0) * h).astype(int), 0, h - 1)
+    return t_base_c + dt_c * pattern[gy, gx]
+
+
+def _average_ranks(a):
+    a = np.asarray(a, dtype=float)
+    order = np.argsort(a, kind="stable")
+    ranks = np.empty(len(a))
+    sorted_a = a[order]
+    i = 0
+    while i < len(a):
+        j = i
+        while j + 1 < len(a) and sorted_a[j + 1] == sorted_a[i]:
+            j += 1
+        ranks[order[i : j + 1]] = (i + j) / 2
+        i = j + 1
+    return ranks
+
+
+def spearman(a, b) -> float:
+    """Rank correlation with average ranks for ties; nan if either side is constant."""
+    ra, rb = _average_ranks(a), _average_ranks(b)
+    if ra.std() == 0 or rb.std() == 0:
+        return float("nan")
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def worst_overlap(score_a, score_b, frac=0.1) -> float:
+    """Share of the worst ceil(frac*n) units (highest score) that both scores agree on."""
+    n = len(score_a)
+    k = max(1, math.ceil(frac * n))
+    top_a = set(np.argsort(-np.asarray(score_a, dtype=float), kind="stable")[:k].tolist())
+    top_b = set(np.argsort(-np.asarray(score_b, dtype=float), kind="stable")[:k].tolist())
+    return len(top_a & top_b) / k
+
+
+def load_design(directory: str, flow_dir: str = ".") -> dict:
+    with open(os.path.join(directory, "meta.json")) as f:
+        meta = json.load(f)
+    with open(os.path.join(directory, "geometry.json")) as f:
+        geometry = json.load(f)
+    thickness = parse_thickness(os.path.join(flow_dir, meta["tech_lef"]))
+    rows = load_em_rows(os.path.join(directory, "em.rpt"))
+    ir_path = os.path.join(directory, "ir_report.txt")
+    total = total_supply_current(ir_path)
+    zero_a = zero_current_threshold(total)
+    built = build_segments(rows, geometry, thickness, zero_a)
+    nonzero = sum(r["current_a"] > zero_a for r in rows)
+    pins = built["pin_connections"]
+    pin_sum = sum(r["current_a"] for r in pins)
+    via_rows = [r for r in rows if r["layer0"] != r["layer1"] and r["current_a"] > zero_a]
+    via_total = sum(r["current_a"] for r in via_rows)
+    via_matched = sum(s["current_a"] for s in built["segments"] if s["kind"] == "via")
+    return {
+        "meta": meta, "geometry": geometry, "thickness": thickness, "segments": built["segments"],
+        "pin_connections": pins, "unmatched": built["unmatched"], "grid_rows": built["grid_rows"],
+        "total_current_a": total, "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
+        "conservation": current_conservation(rows, total), "bump": parse_bump(ir_path),
+        "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
+                      "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == PIN_LAYER), default=0.0)},
+        "via_match": {
+            "n_via_rows": len(via_rows), "matched_current_share": via_matched / via_total if via_total else 1.0,
+            "duplicate_rows": len(built["duplicate_via_rows"]),
+        },
+    }
