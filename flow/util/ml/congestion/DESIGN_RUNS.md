@@ -94,6 +94,48 @@ flow/ml/
 
 ## Changelog
 
+### 2026-11-30 (family test) — Leave-one-circuit-family-out test of the power U-Net, pre-registration (committed before any held-out training)
+
+**Question.** Is the opt-in power-input U-Net, trained the way
+`train_thermal.py` trains it, worth making the default for circuits it has
+no relative of? **Script:** `training/family_holdout_eval.py`.
+
+**Design.** The 9 circuit families (all versions of a circuit, on every
+technology, together). For each family and seed 0-4 (45 runs): remove the
+family, apply the training script's own 70/15/15 split (split seed 42) to
+the remaining designs, train U-Net with `power` inputs on the 70%, keep the
+best epoch on the 15% (augmented, as the script does), 200 epochs, batch 8,
+lr 1e-3. The last 15% is unused, as in the script. Score the held-out
+designs. **Comparators**, fitted on exactly the same train+validation
+designs as the network: `blur` (Gaussian blur of the power estimate, width
+chosen from {1,2,4,8,12,16}) and `linear` (ridge, alpha 1, same features as
+`ridge_power`). **Scoring:** every prediction is min-max rescaled per
+design (same step for all); the network's unscaled score is also reported.
+Per design, the network's value is the mean over 5 seeds.
+
+**Gate before the test counts.** G-repro: the same code with no family
+removed, seed 0, must give weights identical to the shipped
+`checkpoints/power/thermal_best.pt`.
+
+**Decision rule.**
+- R1: over all 30 designs the network is **Better** than `blur` AND than
+  `linear` (`arch_sweep._verdict`, all seven conditions, Holm m=2).
+- R2: in each HotSpot grid group (14 full-grid, 16 coarse-grid), the
+  network's median error is at most 1.25 times the `blur` median.
+- **MAKE IT THE DEFAULT CANDIDATE** only if R1 and R2 both hold. Otherwise
+  **DO NOT make it the default**; the quick HotSpot estimate should then be
+  chosen from the simpler methods, by grid group if they differ.
+- Reported but not deciding: both grid groups, per family, the result
+  without asap7_gcd (its HotSpot range is under 1 C), and the stored raw
+  U-Net family-holdout results (`readiness_sweep.json`, 100 epochs, so not
+  the same recipe).
+
+**Known limits stated now.** Designs are not independent. Labels are HotSpot
+fed this same power estimate. The grid groups are small, and R2's 1.25
+margin is a judgment call. The 200-epoch setting and the architecture were
+chosen after seeing earlier results on these designs, so this is not a test
+on fresh data.
+
 ### 2026-11-30 (integration review) — Independent review: numbers hold, most of the gain is HotSpot's own input; guard bug fixed
 
 **Where this and the integration entry below disagree, this one is right.**
