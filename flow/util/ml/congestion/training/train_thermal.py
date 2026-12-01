@@ -22,6 +22,7 @@ Usage (from flow/):
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 
@@ -39,6 +40,30 @@ from thermal_arch import ARCH_CHOICES, DEFAULT_ARCH_KWARGS, build_thermal_model,
 from thermal_inputs import INPUT_MODES, PowerThermalDataset, in_channels
 
 _DEFAULT_CHECKPOINT_DIR = "util/ml/congestion/checkpoints"
+# The same folder found from this file, so the guard works from any directory.
+_STANDARD_CHECKPOINT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "checkpoints")
+
+
+def check_checkpoint_dir(directory: str, inputs: str) -> None:
+    """Refuse to replace a standard model with a power model, or the reverse."""
+    if inputs == "power" and os.path.realpath(directory) == os.path.realpath(_STANDARD_CHECKPOINT_DIR):
+        raise SystemExit(
+            "--inputs power will not write into the default checkpoint directory, "
+            "because that would overwrite the standard model. Pick another directory."
+        )
+    for name in ("thermal_best.pt", "thermal_last.pt"):
+        checkpoint = os.path.join(directory, name)
+        if not os.path.exists(checkpoint):
+            continue
+        existing = "raw"  # models saved without a sidecar predate input modes
+        if os.path.exists(checkpoint + ".json"):
+            with open(checkpoint + ".json") as f:
+                existing = json.load(f).get("inputs", "raw")
+        if existing != inputs:
+            raise SystemExit(
+                f"{checkpoint} holds a model with '{existing}' inputs; refusing to overwrite it with "
+                f"an '{inputs}' model. Pick another --checkpoint-dir."
+            )
 
 # 5-point discrete Laplacian stencil, shared across calls.
 _LAPLACIAN_KERNEL = torch.tensor(
@@ -174,13 +199,7 @@ def train(args):
         args.checkpoint_dir = _DEFAULT_CHECKPOINT_DIR
         if args.inputs == "power":
             args.checkpoint_dir = os.path.join(_DEFAULT_CHECKPOINT_DIR, "power")
-    elif args.inputs == "power" and os.path.realpath(args.checkpoint_dir) == os.path.realpath(
-        _DEFAULT_CHECKPOINT_DIR
-    ):
-        raise SystemExit(
-            "--inputs power will not write into the default checkpoint directory, "
-            "because that would overwrite the standard model. Pick another directory."
-        )
+    check_checkpoint_dir(args.checkpoint_dir, args.inputs)
 
     dataset_cls = PowerThermalDataset if args.inputs == "power" else ThermalDataset
     dataset = dataset_cls(args.data_dir, augment=True)

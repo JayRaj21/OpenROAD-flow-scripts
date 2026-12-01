@@ -94,6 +94,70 @@ flow/ml/
 
 ## Changelog
 
+### 2026-11-30 (integration review) — Independent review: numbers hold, most of the gain is HotSpot's own input; guard bug fixed
+
+**Where this and the integration entry below disagree, this one is right.**
+
+**Reproduced by the reviewer:** every comparison number (own scoring code);
+default behaviour against a `3bcbeda52` checkout (prediction, 30 report
+lines, training hashes); estimates built from a folder with no label files
+equal the labels' `power_grid` for 30/30; the 21/4/5 split, with the saved
+version chosen on validation only; seeded power training reproduces the
+shipped checkpoint hash exactly; `predict_thermal.py --odb` with a power
+model gives a bit-identical result to `--features` (needs
+`OR_IMAGE=openroad/orfs-ml:latest` and a container path such as
+`/work/results/...`).
+
+**Control runs (reviewer only, scratch, not rerun by me).** 200 epochs, same
+split; median MSE x1000 on the 5 never-used designs, seeds 0 / 1 / 2.
+
+| model | seed 0 | seed 1 | seed 2 |
+|---|---|---|---|
+| raw 5 channels, retrained | 37.3 | 57.6 | 66.1 |
+| scaled and blurred, no power map (21 channels) | 18.3 | 20.8 | 22.0 |
+| with power map (26 channels) | 1.84 | 2.57 | 1.72 |
+
+So the saved model (54.5) is a fair raw-input baseline, and **the power map
+is the main gain** (about 20 to about 2). With the map the network beats the
+no-map version on 29 or 30 of all 30 designs for every seed pairing, and
+beats the blur on 3 of the 5 never-used designs at every seed. The blur
+alone, with no network, has lower error than the saved model on all 30
+designs. On nangate45/tinyRocket the blur (2.2, correlation 0.98) beats the
+network at all three seeds (3.3 / 2.6 / 7.7), and a retrained raw model's
+correlation there ranged -0.33 to 0.62, so the saved model's -0.33 is partly
+seed luck.
+
+**Corrected statements.**
+- 4 of the 5 never-used designs have the same circuit **in training** (not
+  "may be"): asap7_jpeg has asap7_jpeg_lvt (same PDK, same RTL) and two
+  other jpegs; gcd, sky130hd_riscv32i and sky130hs_ibex each have three
+  same-circuit designs. Only tinyRocket has none.
+- "Trained longer" is withdrawn: the saved model has no training record. It
+  is dated after all data files and its error rises train 21.3, validation
+  29.3, test 54.5, so it was probably trained on the same split (inference,
+  not a record).
+- The claim that power training could not overwrite the standard model held
+  only when run from `flow/`.
+- asap7_gcd's HotSpot range is under 1 C, so its normalised target is fragile.
+
+**Fixed.** The overwrite guard no longer depends on the current directory,
+and now refuses to replace a model of one input mode with the other in any
+folder (same-mode retraining still overwrites, as before).
+`predict_thermal.py` now rejects `--power` for a raw model and a `--power`
+file whose standard name is for another design (files carry no design
+identity, so renamed files are not detected), rejects `--grid` other than 64
+for power models, removes temporary files if a step fails, and prints which
+estimate it used. The comparison page now states the same-circuit overlap and
+that the blur beats the saved model, and drops "trained longer". 3 tests
+added (8 in `test_thermal_inputs.py`).
+
+**Not fixed.** The power-input cache is rebuilt every epoch with data loader
+workers (speed only). `--odb` runs can leave a root-owned `__pycache__` in
+`data_collection/`. Older, not from this change: `visualize_thermal.py`
+labels gf180, ihp-sg13g2 and sky130hs designs as sky130hd in its filter.
+Still untested: the extractor script itself, the report scripts and the
+`--odb` path have no unit tests.
+
 ### 2026-11-30 (integration) — The power estimate is now an optional input of the production thermal scripts
 
 Asked for by the user. Not independently reviewed. Defaults are unchanged.

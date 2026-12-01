@@ -164,6 +164,21 @@ def load_features(features_path: str) -> torch.Tensor:
     return torch.from_numpy(x).unsqueeze(0)  # (1, 5, H, W)
 
 
+def check_power_argument(inputs: str, features: str | None, power: str | None) -> None:
+    """Catch an unused or obviously mismatched --power. Files carry no design
+    identity, so only the standard file names can be compared."""
+    if power is None:
+        return
+    if inputs != "power":
+        raise SystemExit("--power was given, but this model does not use a power estimate.")
+    feature_suffix, power_suffix = "_features.npz", "_power_estimate.npz"
+    if features and features.endswith(feature_suffix) and power.endswith(power_suffix):
+        design = os.path.basename(features)[: -len(feature_suffix)]
+        other = os.path.basename(power)[: -len(power_suffix)]
+        if design != other:
+            raise SystemExit(f"--power is for {other!r} but --features is for {design!r}.")
+
+
 def predict(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -172,25 +187,33 @@ def predict(args):
     )
     print(f"[predict] Loaded checkpoint: {args.checkpoint}  (arch={resolved['arch']})")
 
-    tmp_feat = None
-    if args.features:
-        feat_path = args.features
-    else:
-        feat_path = _extract_features_from_odb(args.odb, args.grid)
-        tmp_feat = feat_path
+    check_power_argument(resolved["inputs"], args.features, args.power)
+    if resolved["inputs"] == "power" and args.grid != 64:
+        raise SystemExit("Models with power inputs support only --grid 64.")
 
-    x = load_features(feat_path)
-    if resolved["inputs"] == "power":
-        tmp_power = None
-        if args.power:
-            estimate_path = args.power
-        elif args.odb:
-            estimate_path = tmp_power = _extract_power_from_odb(args.odb)
+    temporary = []
+    try:
+        if args.features:
+            feat_path = args.features
         else:
-            estimate_path = power_path(feat_path)
-        x = torch.from_numpy(power_input(x[0].numpy(), load_power_estimate(estimate_path))).unsqueeze(0)
-        if tmp_power:
-            os.remove(tmp_power)
+            feat_path = _extract_features_from_odb(args.odb, args.grid)
+            temporary.append(feat_path)
+
+        x = load_features(feat_path)
+        if resolved["inputs"] == "power":
+            if args.power:
+                estimate_path = args.power
+            elif args.odb:
+                estimate_path = _extract_power_from_odb(args.odb)
+                temporary.append(estimate_path)
+            else:
+                estimate_path = power_path(feat_path)
+            print(f"[predict] Power estimate: {estimate_path}")
+            x = torch.from_numpy(power_input(x[0].numpy(), load_power_estimate(estimate_path))).unsqueeze(0)
+    finally:
+        for path in temporary:
+            if os.path.exists(path):
+                os.remove(path)
     x = x.to(device)
 
     with torch.no_grad():
@@ -206,9 +229,6 @@ def predict(args):
 
     np.savez(args.out, thermal_pred_norm=thermal_norm)
     print(f"[predict] Saved → {args.out}")
-
-    if tmp_feat and os.path.exists(tmp_feat):
-        os.remove(tmp_feat)
 
 
 if __name__ == "__main__":

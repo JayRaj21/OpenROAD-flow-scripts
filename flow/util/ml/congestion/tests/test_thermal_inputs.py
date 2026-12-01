@@ -58,6 +58,47 @@ class TestPowerInputs(unittest.TestCase):
         self.assertEqual(ti.power_path("d/x_features.npz"), "d/x_power_estimate.npz")
 
 
+class TestGuards(unittest.TestCase):
+    def test_checkpoint_dir_guard_does_not_depend_on_working_directory(self):
+        import train_thermal
+
+        standard = os.path.abspath(train_thermal._STANDARD_CHECKPOINT_DIR)
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as elsewhere:
+            os.chdir(elsewhere)
+            try:
+                with self.assertRaises(SystemExit):
+                    train_thermal.check_checkpoint_dir(standard, "power")
+            finally:
+                os.chdir(before)
+
+    def test_checkpoint_dir_guard_protects_the_other_kind_of_model(self):
+        import train_thermal
+
+        with tempfile.TemporaryDirectory() as d:
+            train_thermal.check_checkpoint_dir(d, "power")  # empty folder is fine
+            open(os.path.join(d, "thermal_best.pt"), "wb").close()  # no sidecar: a raw model
+            train_thermal.check_checkpoint_dir(d, "raw")
+            with self.assertRaises(SystemExit):
+                train_thermal.check_checkpoint_dir(d, "power")
+            with open(os.path.join(d, "thermal_best.pt.json"), "w") as f:
+                f.write('{"inputs": "power"}')
+            train_thermal.check_checkpoint_dir(d, "power")
+            with self.assertRaises(SystemExit):
+                train_thermal.check_checkpoint_dir(d, "raw")
+
+    def test_power_argument(self):
+        sys.path.insert(0, os.path.join(_HERE, "..", "inference"))
+        from predict_thermal import check_power_argument
+
+        check_power_argument("raw", "d/a_features.npz", None)
+        check_power_argument("power", "d/a_features.npz", "e/a_power_estimate.npz")
+        with self.assertRaises(SystemExit):
+            check_power_argument("raw", "d/a_features.npz", "d/a_power_estimate.npz")
+        with self.assertRaises(SystemExit):
+            check_power_argument("power", "d/a_features.npz", "d/b_power_estimate.npz")
+
+
 @unittest.skipUnless(glob.glob(os.path.join(DATA, "*_power_estimate.npz")), "real data not present")
 class TestMatchesExperiment(unittest.TestCase):
     def test_every_design_matches_the_experiment_inputs_exactly(self):

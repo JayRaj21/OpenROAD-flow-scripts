@@ -66,6 +66,11 @@ def choose_blur(estimates: dict, truths: dict, train_keys) -> float:
     return min(scores, key=scores.get)
 
 
+def circuit(key: str) -> str:
+    """'<platform>_<circuit>_<tag>' -> circuit name, with the _lvt variant merged."""
+    return key.split("_", 1)[1].rsplit("_", 1)[0].removesuffix("_lvt")
+
+
 def predict_all(checkpoint: str, data_dir: str, device):
     model, resolved = load_thermal_model(checkpoint, device)
     cls = PowerThermalDataset if resolved["inputs"] == "power" else ThermalDataset
@@ -96,6 +101,9 @@ def build_html(designs: list, blur_width: float, as_produced: dict) -> str:
         return sum(d["error"][a] < d["error"][b] for d in rows)
 
     unseen = [d for d in designs if d["group"] == "test"]
+    trained_circuits = {circuit(d["key"]) for d in designs if d["group"] == "train"}
+    related = sum(circuit(d["key"]) in trained_circuits for d in unseen)
+    blur_beats_old = lower_count("blur", "old", designs)
     sections = [(f"{len(unseen)} designs the new model never saw", unseen), (f"All {len(designs)} designs", designs)]
 
     def chart(title, rows):
@@ -164,12 +172,15 @@ def build_html(designs: list, blur_width: float, as_produced: dict) -> str:
             "</style></head><body>",
             "<h1>Did the power map improve the thermal predictions?</h1>",
             f"<div class='card'><p><strong>{esc(verdict)}</strong> Lower is better.</p>",
-            "<p class='mut'>Only those never-seen designs test the new model, and there are few of them. Some have a "
-            "closely related chip among its training designs. This is one training run on one split.</p></div>",
+            f"<p>The blur uses no neural network, yet it has lower error than your saved model on {blur_beats_old} "
+            f"of {len(designs)} designs. The power map it blurs is the same one HotSpot was given.</p>",
+            "<p class='mut'>&ldquo;Never saw&rdquo; means not used to train the new model or to choose which version "
+            f"to keep. For {related} of these {len(unseen)}, the same circuit built on another chip technology or "
+            "variant was in training. This is one training run on one split.</p></div>",
             "<h2>Typical error (shorter bar = more accurate)</h2>",
             "".join(chart(title, rows) for title, rows in sections),
             "<p class='mut'>The all-designs chart includes designs the new model trained on, so it flatters the new "
-            "model. It is unknown which designs your saved model trained on.</p>",
+            "model. Your saved model has no training record, so which designs it trained on is not recorded.</p>",
             "<h2>How to read this</h2><ul>",
             "<li><strong>Error score:</strong> the average squared difference from HotSpot, times 1,000. The chart "
             "shows the middle (median) design.</li>",
@@ -177,7 +188,8 @@ def build_html(designs: list, blur_width: float, as_produced: dict) -> str:
             "its hottest is 1. Without that step the middle error across all designs is "
             f"{as_produced['old'] * 1000:.1f} for your saved model and {as_produced['new'] * 1000:.1f} for the new one.</li>",
             "<li><strong>The two models differ in more than the map:</strong> the new one also gets rescaled and "
-            "blurred inputs and trained longer. This page does not show how much the map alone contributes.</li>",
+            "blurred inputs, and your saved model's training settings are not recorded. This page does not show "
+            "how much the map alone contributes; separate test runs are summarised in DESIGN_RUNS.md.</li>",
             f"<li><strong>The blur</strong> uses width {blur_width:g} (in map cells), chosen on the new model's "
             "training designs.</li>",
             "<li><strong>HotSpot is a simulator</strong> that was fed this same power map. Matching it does not show "
