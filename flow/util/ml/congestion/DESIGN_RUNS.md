@@ -95,6 +95,63 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 (result) — Electromigration ranking, bump scan with every site kept
+
+Built, independently reviewed, one correction round (checked by tests and by
+me, not by a further independent reviewer). New option `--bump-interval N`.
+Tests: `test_em_ranking.py` 214, `test_em_compare.py` 77, thermal 8 and 13.
+
+**Checks.** Control passed: `--bump-interval 3` at 140/70 reproduces the earlier
+run's em.rpt, sources.txt and via_flow.csv byte for byte on both designs.
+PDNSim prints "reduction factor of 1x" at interval 1. All 8 runs: via matching
+100%, no duplicates, signed balance check passes (worst per-via difference
+3.05% on swerv 280/140, a 1.1e-7 A via just above the 1e-7 floor), total power
+equal to as designed. Every bump site with its centre on the die is used in all
+8 runs.
+
+**PDNSim's rule (inferred from the exported circuit, not from its source;
+reproduces the supply-node set exactly in all 8 runs).** Sites at pitch x
+(i+1/2), used only if the centre is on the die. For each top-layer strap whose
+metal overlaps the bump square: its nodes inside the square, or, if none, that
+strap's node nearest the centre. If no strap overlaps: the one top-layer node
+nearest the centre (so a site with no metal under it is still supplied).
+
+| Run | Sites | Distance to supply mean / max (um) | Worst IR drop | Worst wire / via J | Top 10 kept wires / vias |
+|---|---|---|---|---|---|
+| ibex as designed | own pin | 8 / 19 | 1.02% | 1.81 / 2.82 | - |
+| ibex 40/20 | 36 | 14 / 33 | 1.18% | 1.80 / 2.89 | 8 / 9 |
+| ibex 70/35 | 9 | 27 / 89 | 3.51% | 1.81 / 4.20 | 7 / 3 |
+| ibex 140/70 | 4 | 28 / 71 | 4.12% | 2.04 / 3.91 | 7 / 2 |
+| ibex 280/140 | 1 | 32 / 110 | 1.70% | 1.81 / 2.83 | 8 / 7 |
+| swerv as designed | own pin | 9 / 24 | 1.91% | 1.59 / 3.48 | - |
+| swerv 40/20 | 144 | 16 / 37 | 2.71% | 1.65 / 4.59 | 7 / 7 |
+| swerv 70/35 | 49 | 19 / 42 | 2.77% | 1.62 / 4.45 | 7 / 6 |
+| swerv 140/70 | 9 | 41 / 144 | 4.79% | 2.03 / 5.21 | 2 / 5 |
+| swerv 280/140 | 4 | 35 / 110 | 7.26% | 3.34 / 7.06 | 1 / 2 |
+
+**Reading (observations about these eight runs, not an effect of spacing).**
+With every on-die site supplied, swerv's worst IR drop rose and its top-10
+retention fell at each wider spacing; ibex's did not (its 280/140 row is a
+single 140 um bump at the centre of a 241 um die). Mean distance to the nearest
+supply node does NOT order the drops in either design, so the earlier scan's
+observation about distance does not carry over. Site count and the share of the
+die under bumps (ibex 19-34%, swerv 19-34%) still change with spacing, with one
+placement per spacing. Even the closest layout (40 um) moves some of the top 10
+against the as-designed run.
+
+**What the review found and what was fixed.** My first site check used the
+wrong rule and printed "not confirmed" for three runs where every site was in
+fact supplied; replaced by the rule above, which predicts the node set exactly.
+Mixing different intervals aborted the whole comparison; now only the scan
+table is skipped, with a note. The older `compare_{ibex,swerv}_bumps` pages
+were not regenerated and still carry the old column header.
+
+**Limits.** 40 um is the finest run (whole numbers only); one placement per
+spacing; what-ifs only; no real pad data; not lifetimes, not signoff.
+
+**Next (none started).** Grid-to-pin links; current limits from a technology
+that publishes them; the Blech effect.
+
 ### 2026-12-02 — Electromigration ranking, bump scan with every site kept: plan and checks (written before building)
 
 **Question.** With PDNSim's thinning turned off (`-bump_interval 1`), how do

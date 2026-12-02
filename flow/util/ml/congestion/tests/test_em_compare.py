@@ -674,6 +674,109 @@ class TestBumpScan(unittest.TestCase):
         self.assertNotIn("Bump-pitch scan", em_compare.build_html(report))
 
 
+def site(sites=4, confirmed=True):
+    return {"sites": sites, "confirmed": confirmed}
+
+
+class TestBumpIntervalScan(unittest.TestCase):
+    def setUp(self):
+        TestBumpScan.setUp(self)
+        for run, check in ((self.fine, site(36)), (self.mid, site(9)), (self.coarse, site(4))):
+            run.update(bump_interval=1, bump_sites=check, a2_remedy="", top_layer="metal7", grid_rows={})
+        self.ref.update(a2_remedy="", top_layer="metal7", grid_rows={})
+
+    def _first(self):
+        return em_compare.scan_sentences(self.ref, self.runs, em_compare.scan_rows(self.ref, self.runs))[0]
+
+    def _report(self):
+        with mock.patch.object(em_compare, "load_run", side_effect=self.runs):
+            return em_compare.build_compare(["ref", "p140", "p35", "p70"])
+
+    def test_every_site_kept_with_the_changes_that_remain_and_the_distance_order(self):
+        self.assertEqual(self._first(), (
+            "Supply nodes are top-layer nodes PDNSim tied to the supply for its bumps, not bumps. With bump interval 1 PDNSim tied "
+            "supply nodes to every bump site with its centre on the die in every row (sites: 36, 9 and 4), by a rule inferred from "
+            "the exported circuit, not from PDNSim's source, that reproduces each row's supply-node set exactly. Changing the pitch "
+            "still changes how many bump sites are on the die and where the pattern sits relative to the die edge, so differences "
+            "between rows are not an effect of pitch alone. Mean distance to a supply node orders the rows the same way as worst IR "
+            "drop."))
+        self.assertNotIn("keeps only some", " ".join(self._report()["scan_sentences"]))
+
+    def test_the_distance_sentence_needs_the_data(self):
+        self.mid["ir_summary"]["drop_pct"] = 2.0
+        self.assertNotIn("Mean distance", self._first())
+
+    def test_a_row_that_is_not_confirmed_stops_the_claim(self):
+        for check in (site(9, False), None):
+            self.mid["bump_sites"] = check
+            text = self._first()
+            self.assertIn("is not confirmed for the 70/35 um row, so it is not confirmed that every bump site was kept there.", text)
+            self.assertNotIn("every bump site with its centre on the die", text)
+
+    def test_other_intervals_claim_nothing_about_sites(self):
+        for run in (self.fine, self.mid, self.coarse):
+            run["bump_interval"] = 3
+            del run["bump_sites"]
+        text = self._first()
+        self.assertIn("With bump interval 3 which bump sites were kept is not checked.", text)
+        self.assertNotIn("every bump site", text)
+
+    def test_the_table_has_the_interval_column_only_for_interval_runs(self):
+        report = self._report()
+        self.assertEqual([r["interval"] for r in report["scan"]], [1, 1, 1])
+        page = em_compare.build_html(report)
+        self.assertIn("<th>Size (um)</th><th>Bump interval</th><th>Supply nodes tied for bumps</th>", page)
+        self.assertIn("<tr><td>35</td><td>17.5</td><td>1</td><td>40</td>", page)
+        self.assertIn("<td>bumps 35/17.5 interval 1</td>", page)
+        self.assertIn("(bump interval 1)", " ".join(s for p in report["pairs"] for s in p["supply_answer"]["sentences"]))
+        for run in (self.fine, self.mid, self.coarse):
+            del run["bump_interval"], run["bump_sites"]
+        report = self._report()
+        self.assertNotIn("interval", report["scan"][0])
+        self.assertNotIn("interval", em_compare.build_html(report))
+
+    def test_different_intervals_drop_only_the_scan_table(self):
+        for others, shown in (((1, 3, 1), "(1, 3)"), ((1, None, 1), "(1, none given)"), ((None, 3, None), "(none given, 3)")):
+            for run, interval in zip((self.fine, self.mid, self.coarse), others):
+                run.pop("bump_interval", None)
+                if interval is not None:
+                    run["bump_interval"] = interval
+            report = self._report()
+            note = f"No bump-pitch scan table: the bump runs have different bump intervals {shown}, which one table must not mix."
+            self.assertEqual(report["scan_note"], note)
+            self.assertNotIn("scan", report)
+            self.assertNotIn("scan_sentences", report)
+            self.assertEqual((len(report["pairs"]), len(report["summary"])), (3, 4))
+            page = em_compare.build_html(report)
+            self.assertIn(f"<h2>Bump-pitch scan</h2><p>{note}</p>", page)
+            self.assertIn("All runs", page)
+            self.assertNotIn("Bumps kept", page)
+
+    def test_one_interval_or_one_bump_run_gives_no_note(self):
+        self.assertNotIn("scan_note", self._report())
+        self.assertIsNone(em_compare.scan_skip_note(self.ref, [self.ref, self.fine]))
+
+    def test_load_run_checks_the_sites_of_interval_1_runs_only(self):
+        for interval, expected in ((1, True), (3, None)):
+            with tempfile.TemporaryDirectory() as tmp:
+                meta = {"design": "t/d", "tag": "base", "net": "VDD", "supply": "bumps", "dbu": 2000, "bump_pitch_um": 40.0,
+                        "bump_size_um": 20.0, "bump_interval": interval}
+                for name, obj in (("ranking.json", {"design": {"total_current_a": 1.0, "n_unmatched_rows": 0, "power_source": {}},
+                                                    "units": [], "checks": [], "assumptions": {"top_layer": "metal7"}, "grid_rows": {}}),
+                                  ("meta.json", meta),
+                                  ("geometry.json", {"die": [0, 0, 40, 40], "wires": [["metal7", 0, 19, 40, 21]], "vias": []})):
+                    with open(os.path.join(tmp, name), "w") as f:
+                        json.dump(obj, f)
+                with open(os.path.join(tmp, "sources.txt"), "w") as f:
+                    f.write("V0 Node_metal7_40000_40000 0 DC 1.100000\n")
+                with open(os.path.join(tmp, "em.rpt"), "w") as f:
+                    f.write("Node0 Layer,Node0 X location,Node0 Y location,Node1 Layer,Node1 X location,Node1 Y location,Current\n"
+                            "metal7,20.0,20.0,metal6,20.0,20.0,1e-6\n")
+                run = em_compare.load_run(tmp)
+            self.assertEqual(run["bump_interval"], interval)
+            self.assertEqual(run.get("bump_sites", {}).get("confirmed"), expected)
+
+
 class TestSupplyFiles(unittest.TestCase):
     def test_load_run_reads_supply_ir_summary_sources_and_ranks(self):
         with tempfile.TemporaryDirectory() as tmp:

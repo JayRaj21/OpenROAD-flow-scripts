@@ -2006,6 +2006,215 @@ class TestBumpSentence(unittest.TestCase):
         self.assertIn("it reported 70/35", " ".join(out["answers"]))
 
 
+class TestBumpInterval(unittest.TestCase):
+    setUp = TestExtractErrors.setUp
+    _results = TestExtractErrors._results
+    _meta = TestBumpExtraction._meta
+    _hold = TestBumpExtraction._hold
+
+    def _run(self, interval, ir_text="", returncode=1):
+        def fake_run(cmd, **kwargs):
+            for name in ("em.rpt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json"):
+                open(os.path.join(self.out, name), "w").close()
+            with open(os.path.join(self.out, "ir_report.txt"), "w") as f:
+                f.write(ir_text)
+            return subprocess.CompletedProcess(cmd, returncode, "", "")
+
+        with mock.patch.object(extract_em_segments.subprocess, "run", side_effect=fake_run):
+            extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "bumps", 70.0, 35.0, interval)
+
+    def test_the_interval_is_added_to_the_settings_line_only_when_given(self):
+        self._results(sdc=True)
+        line = "set_pdnsim_source_settings -bump_dx 70 -bump_dy 70 -bump_size 35"
+        for interval, expected in ((1, line + " -bump_interval 1\n"), (None, line + "\n")):
+            with self.assertRaises(SystemExit):
+                self._run(interval)
+            with open(os.path.join(self.out, "run.tcl")) as f:
+                tcl = f.read()
+            self.assertIn(expected, tcl)
+            self.assertEqual("-bump_interval" in tcl, interval is not None)
+
+    def test_meta_records_the_interval_only_when_given(self):
+        self._results(sdc=True)
+        ir = "[em] removed 1 block pins of VDD\n" + _psm(factor="1x") * 2
+        self._run(1, ir, 0)
+        meta = self._meta()
+        self.assertEqual(meta["bump_interval"], 1)
+        self.assertEqual(meta["supply_commands"][1], "set_pdnsim_source_settings -bump_dx 70 -bump_dy 70 -bump_size 35 -bump_interval 1")
+        shutil.rmtree(self.out)
+        self._run(None, ir, 0)
+        self.assertNotIn("bump_interval", self._meta())
+
+    def test_the_factor_1x_line_is_held_to_the_same_pitch_size_and_line_count(self):
+        check = extract_em_segments.check_bump_lines
+        good = _psm(factor="1x")
+        self.assertTrue(check(good * 2, 70, 35)["honoured"])
+        self.assertEqual(check(good * 2, 70, 35)["lines"][0]["reduction"], "1x")
+        for text in (good, good + _psm(140, 70, 35, "1x"), good + _psm(70, 140, 35, "1x"), good + _psm(size=70, factor="1x"),
+                     good + "[INFO PSM-0073] Using bump pattern\n"):
+            self.assertFalse(check(text, 70, 35)["honoured"], text)
+
+    def test_bad_intervals_stop_before_docker(self):
+        self._results(sdc=True)
+        cases = [("bumps", 0, "whole number above 0"), ("bumps", -1, "whole number above 0"), ("bumps", 1.5, "whole number above 0"),
+                 ("bumps", 1.0, "whole number above 0"), ("bumps", True, "whole number above 0")]
+        cases += [(supply, 1, "--bump-interval applies only to --supply bumps") for supply in ("design", "nopin", "quad")]
+        for supply, interval, words in cases:
+            size = (70.0, 35.0) if supply == "bumps" else (None, None)
+            with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+                with self.assertRaises(SystemExit) as cm:
+                    extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, supply, *size, interval)
+            run.assert_not_called()
+            self.assertIn(words, str(cm.exception))
+            self.assertFalse(os.path.exists(self.out))
+
+    def test_the_command_line_refuses_an_interval_that_is_not_an_integer(self):
+        argv = ["x", "--design", "nangate45/gcd", "--supply", "bumps", "--bump-pitch", "70", "--bump-size", "35", "--bump-interval", "1.5"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr"), \
+                mock.patch.object(extract_em_segments, "run_design") as run:
+            with self.assertRaises(SystemExit):
+                extract_em_segments.main()
+        run.assert_not_called()
+
+    def test_the_folder_name_carries_the_interval_after_the_bumps(self):
+        def name(*interval):
+            return os.path.basename(extract_em_segments.default_out_dir("nangate45/ibex", "base", "VDD", 1.0, "bumps", 140.0, 70.0,
+                                                                        *interval))
+
+        self.assertEqual((name(1), name(3), name()), ("nangate45_ibex_base_bumps140s70_i1", "nangate45_ibex_base_bumps140s70_i3",
+                                                      "nangate45_ibex_base_bumps140s70"))
+
+    def test_the_guard_refuses_another_interval(self):
+        self._results(sdc=True)
+        bumps = {"supply": "bumps", "bump_pitch_um": 70.0, "bump_size_um": 35.0}
+        for held, interval in (({"bump_interval": 1}, None), ({"bump_interval": 1}, 3), ({}, 1)):
+            self._hold(**bumps, **held)
+            with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+                with self.assertRaises(SystemExit) as cm:
+                    extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "bumps", 70.0, 35.0, interval)
+            run.assert_not_called()
+            self.assertIn("holds", str(cm.exception))
+            self.assertIn("interval", str(cm.exception))
+            self.assertEqual(os.listdir(self.out), ["meta.json"])
+            shutil.rmtree(self.out)
+        self._hold(**bumps, bump_interval=1)
+        with self.assertRaises(SystemExit) as cm:
+            self._run(1)
+        self.assertIn("Extraction failed", str(cm.exception))
+
+
+def _node_rows(nodes, layer="metal7"):
+    return [{"layer0": layer, "x0": x, "y0": y, "layer1": "metal6", "x1": x, "y1": y, "current_a": 1e-6} for x, y in nodes]
+
+
+class TestBumpSiteCheck(unittest.TestCase):
+    # 100 um die, pitch 40 and size 20: sites at 20, 60 and 100 (on the die edge), 1.4 um wide horizontal top straps
+    XS = (14.0, 22.0, 38.0, 62.0, 98.0)
+
+    def _check(self, strap_ys, expected, pitch=40.0, die=100.0, nodes_x=XS, nodes=None):
+        geometry = {"die": [0.0, 0.0, die, die], "wires": [["metal1", 0.0, 0.0, die, 1.0]]
+                    + [["metal7", 0.0, y - 0.7, die, y + 0.7] for y in strap_ys]}
+        rows = _node_rows(nodes if nodes is not None else [(x, y) for y in strap_ys for x in nodes_x]) + _node_rows([(20.0, 40.0)], "metal5")
+        return em_core.bump_site_check(geometry, rows, [["metal7", x, y] for x, y in expected], pitch, 20.0)
+
+    def test_nodes_inside_the_square_on_overlapping_straps(self):
+        expected = [(x, y) for x in (14.0, 22.0, 62.0, 98.0) for y in (20.0, 60.0, 100.0)]
+        out = self._check((20.0, 60.0, 100.0), expected)
+        self.assertEqual(out, {"sites": 9, "confirmed": True, "not_predicted": 0, "not_exported": 0, "any_inside": True,
+                               "strap_nearest": 0, "no_strap_um": []})
+
+    def test_a_strap_overlapping_by_its_metal_only_gives_its_nodes_nearest_the_centre(self):
+        # centre line 30.5 is outside the square [10, 30] of the site at 20, but the metal starts at 29.8
+        out = self._check((20.0, 30.5), [(22.0, 20.0), (22.0, 30.5)], die=40.0, nodes_x=(2.0, 22.0, 38.0))
+        self.assertEqual((out["sites"], out["confirmed"], out["strap_nearest"], out["no_strap_um"]), (1, True, 1, []))
+        without = self._check((20.0, 30.5), [(22.0, 20.0)], die=40.0, nodes_x=(2.0, 22.0, 38.0))
+        self.assertEqual((without["confirmed"], without["not_exported"], without["not_predicted"]), (False, 1, 0))
+
+    def test_a_site_no_strap_overlaps_gets_the_single_nearest_node(self):
+        out = self._check((32.0, 4.0), [(22.0, 32.0)], die=40.0, nodes_x=(2.0, 22.0, 38.0))
+        self.assertEqual((out["confirmed"], out["any_inside"], out["strap_nearest"], out["no_strap_um"]), (True, False, 0, [2.0]))
+        self.assertFalse(self._check((32.0, 4.0), [(22.0, 32.0), (22.0, 4.0)], die=40.0, nodes_x=(2.0, 22.0, 38.0))["confirmed"])
+
+    def test_a_site_centred_off_the_die_is_not_used_even_when_its_square_overlaps(self):
+        # die 55: the site at 60 has its square [50, 70] on the die and its centre off it
+        out = self._check((20.0,), [(22.0, 20.0)], die=55.0, nodes_x=(22.0, 52.0))
+        self.assertEqual((out["sites"], out["confirmed"]), (1, True))
+        off = self._check((20.0,), [(22.0, 20.0), (52.0, 20.0)], die=55.0, nodes_x=(22.0, 52.0))
+        self.assertEqual((off["confirmed"], off["not_predicted"]), (False, 1))
+
+    def test_a_mismatch_is_counted_both_ways_and_empty_inputs_are_not_confirmed(self):
+        out = self._check((20.0,), [(38.0, 20.0)], die=40.0, nodes_x=(22.0, 38.0))
+        self.assertEqual((out["confirmed"], out["not_predicted"], out["not_exported"]), (False, 1, 1))
+        self.assertFalse(self._check((20.0,), [], die=40.0, nodes=[])["confirmed"])
+        self.assertFalse(self._check((20.0,), [], die=10.0, pitch=40.0)["confirmed"])
+        below = em_core.bump_site_check({"die": [0, 0, 40, 40], "wires": [["metal7", 0, 19, 40, 21]]}, _node_rows([(22.0, 20.0)]),
+                                        [["metal6", 22.0, 20.0]], 40.0, 20.0)
+        self.assertFalse(below["confirmed"])
+
+    def test_the_rule_is_applied_only_to_interval_1_runs_with_supply_nodes(self):
+        geometry = {"die": [0, 0, 40, 40], "wires": [["metal7", 0, 19.3, 40, 20.7]]}
+        rows, sources = _node_rows([(22.0, 20.0)]), {"points_um": [["metal7", 22.0, 20.0]]}
+        meta = {"bump_pitch_um": 40.0, "bump_size_um": 20.0}
+        self.assertTrue(em_core.interval_site_check(dict(meta, bump_interval=1), geometry, rows, sources)["confirmed"])
+        self.assertIsNone(em_core.interval_site_check(dict(meta, bump_interval=3), geometry, rows, sources))
+        self.assertIsNone(em_core.interval_site_check(meta, geometry, rows, sources))
+        self.assertIsNone(em_core.interval_site_check(dict(meta, bump_interval=1), geometry, rows, None))
+
+
+class TestBumpIntervalSentence(unittest.TestCase):
+    HEAD = "Bump sites are at pitch x (i + 1/2) with centres on the die"
+
+    def _text(self, check, interval=1):
+        r = TestBumpSentence._bumps(TestBumpSentence(), _psm(factor=f"{interval}x") * 2)
+        r["design"]["bump_interval"] = interval
+        r["assumptions"]["bump_sites"] = check
+        return em_ranking.supply_sentence(r)
+
+    def _site(self, sites=36, confirmed=True, missing=0, extra=0, inside=True, nearest=0, no_strap=()):
+        return {"sites": sites, "confirmed": confirmed, "not_predicted": missing, "not_exported": extra, "any_inside": inside,
+                "strap_nearest": nearest, "no_strap_um": list(no_strap)}
+
+    def test_a_confirmed_run_states_the_rule_with_only_the_parts_that_occur(self):
+        self.assertIn("and 35 um size with a bump interval of 1; it reported 70/35 with a reduction factor of 1x. " + self.HEAD +
+                      ". PDNSim tied supply nodes to every one of them (36 of 36 sites). This rule was inferred from the exported "
+                      "circuit, not from PDNSim's source, and it reproduces this run's supply-node set exactly: nodes inside the square "
+                      "on each top-layer strap that overlaps it; the single nearest top-layer node when no strap overlaps the square "
+                      "(2 sites, 1.6 um outside). 16 nodes on metal7 were supply points", self._text(self._site(no_strap=[1.6, 1.6])))
+        text = self._text(self._site(nearest=3))
+        self.assertIn("overlaps it; the strap's nearest node when none lies inside. 16 nodes", text)
+        self.assertNotIn("no strap overlaps", text)
+        text = self._text(self._site(1))
+        self.assertIn("(1 of 1 site)", text)
+        self.assertNotIn("nearest", text)
+        self.assertIn("(1 site, 0.5 um outside)", self._text(self._site(no_strap=[0.5])))
+        self.assertIn("(2 sites, 0.5 to 2.6 um outside)", self._text(self._site(no_strap=[2.6, 0.5])))
+
+    def test_a_mismatch_is_not_confirmed(self):
+        text = self._text(self._site(confirmed=False, missing=2, extra=5))
+        self.assertIn("(36 sites). The rule inferred from the exported circuit, not from PDNSim's source, does not reproduce this run's "
+                      "supply-node set (2 exported nodes not predicted, 5 predicted nodes not exported), so it is not confirmed that "
+                      "every site was kept.", text)
+        self.assertNotIn("every one of them", text)
+        self.assertNotIn("kept only some", text)
+
+    def test_other_intervals_and_a_missing_circuit_claim_nothing(self):
+        for text, words in ((self._text(None, 3), "checked only for bump interval 1"), (self._text(None), "could not run")):
+            self.assertIn(words, text)
+            self.assertNotIn("every one of them", text)
+            self.assertNotIn("kept only some", text)
+
+    def test_rank_carries_the_fields_only_with_an_interval(self):
+        design = synthetic_design()
+        design["meta"] = dict(design["meta"], supply="bumps", pins_removed=1, bump_pitch_um=70.0, bump_size_um=35.0)
+        out = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertNotIn("bump_interval", out["design"])
+        self.assertNotIn("bump_sites", out["assumptions"])
+        design["meta"]["bump_interval"] = 1
+        design["bump_sites"] = self._site()
+        out = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertEqual((out["design"]["bump_interval"], out["assumptions"]["bump_sites"]), (1, self._site()))
+
+
 class TestQuadPoints(unittest.TestCase):
     def _geometry(self, wires):
         return {"die": [0, 0, 100, 100], "wires": wires, "vias": [], "pins": []}

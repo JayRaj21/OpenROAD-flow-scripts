@@ -386,6 +386,9 @@ def rank(design, pattern, t_base=105, flat=False):
     if _supply(result) == "bumps":
         result["design"].update(bump_pitch_um=ir["bump_pitch_um"], bump_size_um=ir["bump_size_um"])
         result["assumptions"]["bump_reported"] = ir.get("bump_reported")
+        if "bump_interval" in ir:
+            result["design"]["bump_interval"] = ir["bump_interval"]
+            result["assumptions"]["bump_sites"] = design.get("bump_sites")
     result["checks"] = build_checks(result)
     result["answers"] = build_answers(result)
     return result
@@ -517,6 +520,35 @@ def _bumps_kept_text(sources, size, factor):
     return f". PDNSim kept only some bump sites (its 'reduction factor of {factor}'), so {used}"
 
 
+def _no_strap_text(distances):
+    low, high = f"{min(distances):.3g}", f"{max(distances):.3g}"
+    um = low if low == high else f"{low} to {high}"
+    return f"({len(distances)} {'site' if len(distances) == 1 else 'sites'}, {um} um outside)"
+
+
+def _site_check_text(interval, check):
+    if interval != 1:
+        return "Which bump sites were kept is checked only for bump interval 1, so it is not checked for this run."
+    if check is None:
+        return "The site check could not run, because the folder records no supply nodes."
+    n = check["sites"]
+    noun = "site" if n == 1 else "sites"
+    head = "Bump sites are at pitch x (i + 1/2) with centres on the die"
+    if not check["confirmed"]:
+        return (f"{head} ({n} {noun}). The rule inferred from the exported circuit, not from PDNSim's source, does not reproduce this "
+                f"run's supply-node set ({check['not_predicted']} exported nodes not predicted, {check['not_exported']} predicted nodes "
+                "not exported), so it is not confirmed that every site was kept.")
+    parts = []
+    if check["any_inside"]:
+        parts.append("nodes inside the square on each top-layer strap that overlaps it")
+    if check["strap_nearest"]:
+        parts.append("the strap's nearest node when none lies inside")
+    if check["no_strap_um"]:
+        parts.append(f"the single nearest top-layer node when no strap overlaps the square {_no_strap_text(check['no_strap_um'])}")
+    return (f"{head}. PDNSim tied supply nodes to every one of them ({n} of {n} {noun}). This rule was inferred from the exported "
+            f"circuit, not from PDNSim's source, and it reproduces this run's supply-node set exactly: {'; '.join(parts)}.")
+
+
 def high_drop_warning(drop_pct):
     """Warning for a run whose worst IR drop is too large for its fixed loads to mean a working design; None otherwise."""
     if drop_pct is None or drop_pct <= HIGH_DROP_PCT:
@@ -532,14 +564,20 @@ def _bumps_text(result):
     removed = (f"the design's own {d['net']} pin was removed ({d['pins_removed']} removed) and" if d.get("pins_removed")
                else f"the design has no {d['net']} pin, so none was removed, and")
     text = f"What-if supply layout: {removed} PDNSim was told to use bumps of {pitch:g} um pitch and {size:g} um size"
+    interval = d.get("bump_interval")
+    if interval is not None:
+        text += f" with a bump interval of {interval}"
     lines = (a.get("bump_reported") or {}).get("lines") or []
     clause = _sources_clause(a.get("sources"))
     shown = ", ".join(dict.fromkeys(_reported_bump_text(line) for line in lines))
     if lines and all(bump_line_matches(line, pitch, size) for line in lines):
         factor = ", ".join(dict.fromkeys(line["reduction"] or "not stated" for line in lines))
         text += f"; it reported {shown} with a reduction factor of {factor}"
-        text += _bumps_kept_text(a.get("sources"), size, factor)
-        return text + (f"; {clause}." if clause else ".")
+        if interval is None:
+            text += _bumps_kept_text(a.get("sources"), size, factor)
+            return text + (f"; {clause}." if clause else ".")
+        text += f". {_site_check_text(interval, a.get('bump_sites'))}"
+        return text + (f" {clause[0].upper()}{clause[1:]}." if clause else "")
     text += f"; it reported {shown}, which is not what was requested" if lines else "; it printed no bump pattern line"
     return text + (f"; {clause}" if clause else "") + ". Treat this run with caution."
 

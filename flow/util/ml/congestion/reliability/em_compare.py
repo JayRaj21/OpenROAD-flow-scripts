@@ -5,7 +5,7 @@ The first directory is the reference; each other directory is compared with it u
 when it is the same design, tag, net and geometry, for example the same design at another switching-activity scale or
 with a what-if supply layout (extract_em_segments.py --supply). A run with another supply gets an answer block on whether
 the list of worst wires and vias survives the change. Two or more comparable --supply bumps runs also get a bump-pitch
-scan table. Runs that are not comparable are listed with the reason. The summary table covers every run.
+scan table; when their --bump-interval values differ (or only some have one) the table is left out with a note. Runs that are not comparable are listed with the reason. The summary table covers every run.
 
 From flow/, after em_ranking.py has been run on every directory:
   python3 util/ml/congestion/reliability/em_compare.py --dirs util/ml/congestion/experiments/em/nangate45_gcd_base \\
@@ -45,7 +45,8 @@ NUMBER_WORD = {2: "two", 3: "three", 4: "four"}
 def _supply_name(run: dict) -> str:
     if run["supply"] == "bumps":
         return (f"a layout with the design's own pin removed and bumps at {run['bump_pitch_um']:g} um pitch and "
-                f"{run['bump_size_um']:g} um size")
+                f"{run['bump_size_um']:g} um size"
+                + (f" (bump interval {run['bump_interval']})" if "bump_interval" in run else ""))
     return SUPPLY_NAME[run["supply"]]
 
 
@@ -61,7 +62,9 @@ def _bump_factor(meta: dict) -> dict:
 
 
 def _bump_fields(source: dict) -> dict:
-    return {k: source[k] for k in ("bump_pitch_um", "bump_size_um")} if source.get("supply") == "bumps" else {}
+    if source.get("supply") != "bumps":
+        return {}
+    return {k: source[k] for k in ("bump_pitch_um", "bump_size_um", "bump_interval") if k in source}
 
 
 def _read(directory, name):
@@ -88,7 +91,7 @@ def load_run(directory: str) -> dict:
     ranking, meta, geometry = _read(directory, "ranking.json"), _read(directory, "meta.json"), _read(directory, "geometry.json")
     canonical = json.dumps({"wires": geometry["wires"], "vias": geometry["vias"]}, sort_keys=True, separators=(",", ":"))
     sources_path = os.path.join(directory, em_core.SOURCES)
-    return {
+    run = {
         "dir": directory, "design": meta["design"], "tag": meta["tag"], "net": meta["net"], "supply": meta.get("supply", "design"),
         "ir_summary": em_core.parse_ir_summary(os.path.join(directory, em_core.IR_REPORT)),
         "sources": em_core.parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None,
@@ -103,6 +106,10 @@ def load_run(directory: str) -> dict:
         "n_unmatched_rows": ranking["design"]["n_unmatched_rows"], "die_um": geometry.get("die"), **_bump_fields(meta),
         **_bump_factor(meta),
     }
+    if run.get("bump_interval") == 1:
+        rows = em_core.load_em_rows(os.path.join(directory, "em.rpt"))
+        run["bump_sites"] = em_core.interval_site_check(meta, geometry, rows, run["sources"])
+    return run
 
 
 def comparable(a: dict, b: dict) -> tuple:
@@ -266,9 +273,19 @@ def scan_reference(ref: dict):
     return dict(_supply_geometry(ref), drop_pct=ir["drop_pct"] if ir else None)
 
 
+def scan_skip_note(ref: dict, runs: list):
+    """Why the bump runs get no scan table although there are enough of them; None otherwise."""
+    bumps = _bump_runs(ref, runs)
+    intervals = list(dict.fromkeys(r.get("bump_interval") for r in bumps))
+    if len(bumps) < 2 or len(intervals) < 2:
+        return None
+    shown = ", ".join("none given" if i is None else str(i) for i in intervals)
+    return f"No bump-pitch scan table: the bump runs have different bump intervals ({shown}), which one table must not mix."
+
+
 def scan_rows(ref: dict, runs: list) -> list:
     bumps = _bump_runs(ref, runs)
-    if len(bumps) < 2:
+    if len(bumps) < 2 or scan_skip_note(ref, runs):
         return []
     finest, rows = bumps[0], []
     for r in bumps:
@@ -277,6 +294,8 @@ def scan_rows(ref: dict, runs: list) -> list:
                "sources_by_layer": sources["by_layer"] if sources else None, "drop_pct": ir["drop_pct"] if ir else None,
                "A1a": r["checks"].get("A1a"), "A2": r["checks"].get("A2", "not computed"), "reduction": r.get("bump_factor"),
                **_supply_geometry(r)}
+        if "bump_interval" in r:
+            row.update(interval=r["bump_interval"], site_check=r.get("bump_sites"))
         for kind in KINDS:
             unit, j, _ = _worst(r, kind)
             row.update({f"worst_{kind}_id": unit, f"worst_{kind}_j": j, f"kept_vs_ref_{kind}": _kept(ref, r, kind),
@@ -292,6 +311,31 @@ def _distance_orders_drop(table: list) -> bool:
         return False
     ordered = sorted(table, key=lambda r: r["dist_mean_um"])
     return all(a["dist_mean_um"] < b["dist_mean_um"] and a["drop_pct"] < b["drop_pct"] for a, b in zip(ordered, ordered[1:]))
+
+
+def _scan_site_claim(rows: list) -> str:
+    interval = rows[0]["interval"]
+    if interval != 1:
+        return f"With bump interval {interval} which bump sites were kept is not checked."
+    checks = [r["site_check"] for r in rows]
+    unconfirmed = [f"{r['pitch_um']:g}/{r['size_um']:g}" for r, c in zip(rows, checks) if c is None or not c["confirmed"]]
+    if unconfirmed:
+        noun = "row" if len(unconfirmed) == 1 else "rows"
+        return (f"With bump interval 1 the site rule inferred from the exported circuit is not confirmed for the {_join(unconfirmed)} um "
+                f"{noun}, so it is not confirmed that every bump site was kept there.")
+    return ("With bump interval 1 PDNSim tied supply nodes to every bump site with its centre on the die in every row (sites: "
+            f"{_join([str(c['sites']) for c in checks])}), by a rule inferred from the exported circuit, not from PDNSim's source, that "
+            "reproduces each row's supply-node set exactly.")
+
+
+def _scan_site_sentence(rows: list) -> str:
+    """First scan sentence for runs made with a --bump-interval."""
+    text = (f"Supply nodes are top-layer nodes PDNSim tied to the supply for its bumps, not bumps. {_scan_site_claim(rows)} "
+            "Changing the pitch still changes how many bump sites are on the die and where the pattern sits relative to the die edge, "
+            "so differences between rows are not an effect of pitch alone.")
+    if _distance_orders_drop(rows):
+        text += " Mean distance to a supply node orders the rows the same way as worst IR drop."
+    return text
 
 
 def _scan_layout_sentence(rows: list, reference) -> str:
@@ -338,7 +382,7 @@ def _scan_tie_sentence(ref: dict, bumps: list):
 
 def scan_sentences(ref: dict, runs: list, rows: list) -> list:
     count = NUMBER_WORD.get(len(rows), str(len(rows)))
-    out = [_scan_layout_sentence(rows, scan_reference(ref)),
+    out = [_scan_site_sentence(rows) if "interval" in rows[0] else _scan_layout_sentence(rows, scan_reference(ref)),
            f"{count.capitalize()} pitches, one bump position pattern each, with bump count and position changing along with pitch; "
            "this is not a convergence study."]
     tie = _scan_tie_sentence(ref, _bump_runs(ref, runs))
@@ -485,6 +529,9 @@ def build_compare(dirs: list) -> dict:
     rows = scan_rows(ref, runs)
     if rows:
         report.update(scan=rows, scan_reference=scan_reference(ref), scan_sentences=scan_sentences(ref, runs, rows))
+    note = scan_skip_note(ref, runs)
+    if note:
+        report["scan_note"] = note
     warnings = _high_drop_warnings(runs)
     if warnings:
         report["warnings"] = warnings
@@ -497,7 +544,8 @@ def _num(v, fmt):
 
 def _supply_cell(row: dict) -> str:
     if row["supply"] == "bumps":
-        return f"bumps {row['bump_pitch_um']:g}/{row['bump_size_um']:g}"
+        interval = f" interval {row['bump_interval']}" if "bump_interval" in row else ""
+        return f"bumps {row['bump_pitch_um']:g}/{row['bump_size_um']:g}{interval}"
     return row["supply"]
 
 
@@ -527,11 +575,14 @@ def _centres_text(centres) -> str:
 
 
 def _scan_html(report: dict) -> str:
+    if "scan_note" in report:
+        return f"<h2>{SCAN_TITLE}</h2><p>{html.escape(report['scan_note'])}</p>"
     if "scan" not in report:
         return ""
     esc = html.escape
     rows = "".join(
-        f"<tr><td>{r['pitch_um']:g}</td><td>{r['size_um']:g}</td><td>{_num(r['sources_total'], 'd')}</td>"
+        f"<tr><td>{r['pitch_um']:g}</td><td>{r['size_um']:g}</td>" + (f"<td>{r['interval']}</td>" if "interval" in r else "")
+        + f"<td>{_num(r['sources_total'], 'd')}</td>"
         f"<td>{esc(', '.join(f'{k} ({n})' for k, n in sorted((r['sources_by_layer'] or {}).items())) or 'n/a')}</td>"
         f"<td>{_num(r['bumps_kept'], 'd')}</td><td>{_centres_text(r['bump_centres_um'])}</td>"
         f"<td>{_num(r['dist_mean_um'], '.0f')}</td><td>{_num(r['dist_max_um'], '.0f')}</td>"
@@ -544,11 +595,13 @@ def _scan_html(report: dict) -> str:
         for r in report["scan"]
     )
     columns = (
-        "Pitch (um)", "Size (um)", "Supply nodes under bumps", "By layer", "Bumps kept", "Bump centres (um)",
+        "Pitch (um)", "Size (um)", "Supply nodes tied for bumps", "By layer", "Bumps kept", "Bump centres (um)",
         "Mean distance to a supply node (um)", "Max distance to a supply node (um)", "Worst IR drop (%)", "Worst wire (J, MA/cm²)",
         "Worst via (J, MA/cm²)", f"Wires kept in the reference's top {TOP_N}", f"Vias kept in the reference's top {TOP_N}",
         f"Wires kept in the finest pitch's top {TOP_N}", f"Vias kept in the finest pitch's top {TOP_N}",
         "Wire rank agreement with the reference", "Via rank agreement with the reference", "A1a", "A2")
+    if "interval" in report["scan"][0]:
+        columns = columns[:2] + ("Bump interval",) + columns[2:]
     head = "".join(f"<th>{h}</th>" for h in columns)
     return (f"<h2>{SCAN_TITLE}</h2>" + "".join(f"<p>{esc(t)}</p>" for t in report["scan_sentences"])
             + f"<div class='t'><table><tr>{head}</tr>{_scan_reference_html(report['scan_reference'], columns)}{rows}</table></div>")
@@ -621,6 +674,8 @@ def main():
             print(f"[em] {s}")
     for s in report.get("scan_sentences", []):
         print(f"[em] {s}")
+    if "scan_note" in report:
+        print(f"[em] {report['scan_note']}")
     for s in report["not_comparable"]:
         print(f"[em] {s['dir']}: not compared: {s['reason']}")
     print(f"[em] wrote {args.out}/compare.json and compare.html")

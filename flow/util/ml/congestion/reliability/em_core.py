@@ -375,6 +375,62 @@ def _layer_index(name: str) -> int:
     return int(m.group(1)) if m else -1
 
 
+def bump_site_check(geometry: dict, rows: list, points_um: list, pitch_um: float, size_um: float) -> dict:
+    """Predict the supply nodes of a bump-interval-1 run and compare them with the exported ones.
+
+    The rule is inferred from the exported circuit, not read in PDNSim's source. Sites are at pitch * (i + 1/2) in x and y with the
+    centre on the die. Each top-layer strap whose rectangle overlaps a site's square gives its nodes inside the square, or else its
+    one node nearest the centre. A site no strap overlaps gets the single nearest top-layer node. Top-layer nodes are the em.rpt
+    (rows) end points on that layer.
+    """
+    x0, y0, x1, y1 = geometry["die"]
+    top = max((w[0] for w in geometry["wires"]), key=_layer_index)
+    nodes = sorted({(round(r[f"x{i}"], 4), round(r[f"y{i}"], 4)) for r in rows for i in (0, 1) if r[f"layer{i}"] == top})
+    tol = AXIS_TOLERANCE_UM
+    straps = []
+    for _, ax, ay, bx, by in (w for w in geometry["wires"] if w[0] == top):
+        on = [(x, y) for x, y in nodes if ax - tol <= x <= bx + tol and ay - tol <= y <= by + tol]
+        if on:
+            straps.append((ax, ay, bx, by, on))
+    half = size_um / 2
+
+    def centres(low, high):
+        return [c for c in (pitch_um * (i + 0.5) for i in range(int(high / pitch_um) + 1)) if low <= c <= high]
+
+    sites = [(x, y) for x in centres(x0, x1) for y in centres(y0, y1)]
+    predicted, any_inside, strap_nearest, no_strap_um = set(), False, 0, []
+    for cx, cy in sites if nodes else []:
+        def distance(node):
+            return math.hypot(node[0] - cx, node[1] - cy)
+
+        overlapping = [on for ax, ay, bx, by, on in straps
+                       if ax <= cx + half + tol and bx >= cx - half - tol and ay <= cy + half + tol and by >= cy - half - tol]
+        if not overlapping:
+            x, y = min(nodes, key=distance)
+            predicted.add((x, y))
+            no_strap_um.append(round(max(abs(x - cx), abs(y - cy)) - half, 4))
+        for on in overlapping:
+            inside = [(x, y) for x, y in on if abs(x - cx) <= half + tol and abs(y - cy) <= half + tol]
+            if inside:
+                predicted.update(inside)
+                any_inside = True
+            else:
+                predicted.add(min(on, key=distance))
+                strap_nearest += 1
+    expected = {(top, x, y) for x, y in predicted}
+    exported = {(layer, round(x, 4), round(y, 4)) for layer, x, y in points_um}
+    return {"sites": len(sites), "confirmed": bool(expected) and expected == exported, "not_predicted": len(exported - expected),
+            "not_exported": len(expected - exported), "any_inside": any_inside, "strap_nearest": strap_nearest,
+            "no_strap_um": no_strap_um}
+
+
+def interval_site_check(meta: dict, geometry: dict, rows: list, sources):
+    """bump_site_check for a bump-interval-1 run; None for any other run, where the rule is not claimed, or without supply nodes."""
+    if meta.get("bump_interval") != 1 or not sources:
+        return None
+    return bump_site_check(geometry, rows, sources["points_um"], meta["bump_pitch_um"], meta["bump_size_um"])
+
+
 def quad_points(geometry: dict) -> list:
     """One supply point per die quadrant: the spot on the top-layer wire centre lines nearest the quadrant centre."""
     wires = geometry["wires"]
@@ -484,6 +540,7 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
         signed = signed_conservation(rows, flow, total, zero_a, net_type, solve_meta["load_polarity"],
                                      solve_meta["source_layers"], solve_meta["load_layers"])
         agreement = dict(solve_agreement(rows, flow), n_multi=n_multi)
+    sources = parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None
     return {
         "meta": meta, "geometry": geometry, "thickness": thickness, "segments": built["segments"],
         "pin_connections": pins, "unmatched": built["unmatched"], "grid_rows": built["grid_rows"],
@@ -491,7 +548,7 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
         "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
         "conservation": current_conservation(rows, total), "bump": parse_bump(ir_path),
         "signed_conservation": signed, "solve_agreement": agreement, "solve_meta": solve_meta,
-        "sources": parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None,
+        "sources": sources, "bump_sites": interval_site_check(meta, geometry, rows, sources),
         "ir_summary": parse_ir_summary(ir_path),
         "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
                       "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == PIN_LAYER), default=0.0)},
