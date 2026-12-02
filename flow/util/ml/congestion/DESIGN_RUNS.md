@@ -95,6 +95,45 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration ranking, bump-pitch scan: plan and acceptance checks (written before building)
+
+**Question.** How much does the ranking move as PDNSim's bump pitch changes,
+with the design's own pin removed?
+
+**Runs.** ibex and swerv, VDD, pitch/size 35/17.5, 70/35, 140/70 (the default)
+and 280/140 um: 8 runs. Size is kept at half the pitch so coverage stays
+constant and only granularity changes. gcd is excluded (no pin; its 12 possible
+sources are one metal4 column). A failing pitch is recorded, never swapped.
+
+**Probes first.** P0 `help` of `set_pdnsim_source_settings`,
+`analyze_power_grid`, `write_pg_spice` (stop if no bump settings). P1 settings
+honoured by both analyze and the circuit export (each prints its own PSM-0073
+line); try `-source_type BUMPS` if not; stop if neither works. P2 (information)
+pin kept with the same settings. P3 what the printed "reduction factor" does,
+if it can be controlled; it is recorded, not scanned. P4 where bumps fall
+relative to the die; if there is no offset option, that is a limit.
+
+**Build.** `--supply bumps --bump-pitch P --bump-size S` (folders
+`_bumps<P>s<S>`, overwrite guard includes both); every PSM-0073 line must match
+the request or the run fails; a supply sentence from the reported values; a
+plain scan table in the comparison page (source count, worst IR drop, worst
+wire and via, top-10 kept against as designed and against the finest pitch,
+order agreement, checks). No statement of where the ranking "settles", no chart.
+
+**Acceptance (a failure is reported, never adjusted).** R1 a fresh as-designed
+run is byte-identical to the existing one; R2 the 140/70 run reproduces the
+existing pin-removed run (em.rpt, sources.txt, via_flow.csv) byte for byte; R3
+reported pitch and size equal the request; R4 source counts against pitch
+reported whether or not monotonic; R5 via matching at least 99% with no
+duplicates and the signed balance check passes, per run; R6 total power and
+layout data equal the as-designed run; R7 all existing run and comparison
+folders unchanged by hash.
+
+**Limits.** One bump phase per pitch, so differences between pitches mix
+spacing with position; the reduction factor is PDNSim's own; four pitches say
+nothing about convergence; what-ifs only, no realistic pad data; not lifetimes,
+not signoff.
+
 ### 2026-12-02 (result) — Electromigration ranking, signed conservation check: passes on all 14 runs
 
 Built through plan, build, independent review, one correction round (checked
