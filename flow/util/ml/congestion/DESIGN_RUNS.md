@@ -95,6 +95,49 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration ranking, signed conservation check: plan and acceptance checks (written before building)
+
+**Question.** Check A2 fails on the ibex and swerv what-if runs because it adds
+via currents without sign. Replace it with a check that has the direction.
+
+**Corrections to the entry below (not edited).** "ibex nopin 29 stacks, 3.1%"
+is the lower layer pairs only (upper pairs: 11 vias, 7.2%). "swerv quad 74,
+8.9%" mixes two groups (lower pairs: 74 vias, 3.2%; upper pairs: 65, 8.9%).
+The worst disagreement with em.rpt was 1.02% (swerv quad), not "within 1%".
+The reviewer's 1.00000 divided the solve's own via current by the sum of the
+netlist loads, which Kirchhoff's law makes exact for any solve; it was not a
+comparison of em.rpt with power / voltage. The new check makes that comparison.
+
+**Where direction comes from.** `analyze_power_grid -voltage_file` writes one
+row per cell terminal (6 decimals), none for grid or via nodes, so it cannot
+give via direction (probe P1 confirms). Instead PDNSim's exported circuit
+(`write_pg_spice`) is solved inside the container with scipy (new
+`reliability/em_solve.py`); the host reads only a small CSV of per-via signed
+current. P0: scipy present in the image (else run the solve on the host and log
+the dependency; else stop). P2: the load polarity of a ground netlist is read
+from the netlist and recorded, never inferred from the net name.
+
+**The check.** A2: for each adjacent layer pair, the sum over em.rpt via rows of
+(solved direction x em.rpt current) equals the supply current (power / voltage)
+within 1%. Vias whose direction is undetermined widen the result into an
+interval; it passes only if the whole interval is inside the tolerance. No solve
+data means "not computed, re-extract", never a pass. A2u: the old unsigned sum
+becomes information; its excess is explained as current flowing against the main
+direction only if A2 passed and the numbers satisfy
+unsigned = 1 + 2 x reverse share within 1%.
+
+**Acceptance (a failure is reported, never adjusted).** em.rpt, geometry.json
+and power_report.txt byte-identical after re-extracting all 14 runs; every
+unit's J unchanged; signed interval within 0.99-1.01 for every applicable pair
+in all 14 runs, including the four that fail the old check; no reverse current
+in as-designed runs; reverse shares within 0.5 percentage points of the
+reviewer's solves (ibex nopin 3.1% lower / 7.2% upper; swerv quad 3.2% / 8.9%);
+ground runs pass with the recorded polarity; em.rpt agrees with the solve to
+about 1% on via rows above 1e-7 A.
+
+**Non-goals.** No grid-to-pin links, current limits, Blech effect, new supply
+scenarios or other platforms; not lifetimes, not signoff.
+
 ### 2026-12-02 (result) — Electromigration ranking, supply-layout sensitivity: the worst units depend strongly on where current enters
 
 Built through plan, build, independent review, one correction round (checked
