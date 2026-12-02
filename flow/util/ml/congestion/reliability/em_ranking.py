@@ -68,14 +68,19 @@ def _words(result):
             "load": "leaves", "grid": "power-grid", "kind": "power"}
 
 
+def _supply(result):
+    return result["design"].get("supply", "design")
+
+
 def _reviewed(result):
     d = result["design"]
-    return d.get("name") in REVIEWED and d.get("net", "VDD") == "VDD" and _scale(result) == 1
+    return d.get("name") in REVIEWED and d.get("net", "VDD") == "VDD" and _scale(result) == 1 and _supply(result) == "design"
 
 
 def _not_checked(result):
     d = result["design"]
     label = f"{d.get('name', 'this design')} {d.get('net', 'VDD')}" + ("" if _scale(result) == 1 else f" at {_scale(result):g}x activity")
+    label += "" if _supply(result) == "design" else f" with the {_supply(result)} what-if supply"
     return f" This was measured on VDD of nangate45 gcd and ibex only; not checked for {label}."
 
 
@@ -87,9 +92,29 @@ def balance_note(result):
     return BALANCE_NOTE.format(load=_words(result)["load"]) + ("" if _reviewed(result) else _not_checked(result))
 
 
-def via_note(result):
-    way = "Return current passes upward" if _net_type(result) == "ground" else "Load current passes downward"
-    return f"{way} through each via level; this does not test the supply model."
+def via_note(result, a2_failed=False):
+    ground = _net_type(result) == "ground"
+    if _supply(result) == "design":
+        way = "Return current passes upward" if ground else "Load current passes downward"
+        return f"{way} through each via level; this does not test the supply model."
+    how = "carry" if a2_failed else "can carry"
+    return (f"{'Return' if ground else 'Load'} current passes through each via level; under this what-if supply some stacks {how} "
+            "current upward and back down" + (" (see check A2)." if a2_failed else "."))
+
+
+def a2_caution(result, check):
+    if _supply(result) == "design":
+        return f"Caution: check A2 failed, so the currents here should not be trusted. {check['detail']}"
+    d, current = result["design"], _words(result)["current"]
+    reviewed = d.get("name") in ("nangate45/ibex", "nangate45/swerv") and d.get("net", "VDD") == "VDD" and _scale(result) == 1
+    return (
+        f"Check A2 (via currents add up to the {current}) failed: it adds via currents without sign, and under this what-if supply "
+        f"some via stacks carry current upward and back down, so the sum exceeds the {current}. An independent solve of PDNSim's "
+        "circuit (reviewer's one-off check on ibex and swerv nopin/quad) found the signed net current through every layer pair "
+        f"equal to the {current} and reproduced em.rpt's via currents within 1%. This tool does not compute the signed check."
+        + ("" if reviewed else " That check was not made for this run.")
+        + f" {check['detail']}"
+    )
 
 
 def power_source_sentence(result):
@@ -240,10 +265,12 @@ def rank(design, pattern, t_base=105, flat=False):
             "n_rows": design["n_rows"], "n_nonzero_rows": design["n_nonzero"], "total_current_a": design["total_current_a"],
             "n_segments": len(design["segments"]), "n_unmatched_rows": len(design["unmatched"]),
             "net_type": ir.get("net_type", "power"), "activity_scale": ir.get("activity_scale", 1.0),
+            "supply": ir.get("supply", "design"), "pins_removed": ir.get("pins_removed"), "vsrc_points_um": ir.get("vsrc_points_um"),
             "activity_command": ir.get("activity_command"), "power_source": design["power_source"],
         },
         "assumptions": {
             "t_base_c": t_base, "dt_c": list(DT_LIST), "ea_ev": list(EA_LIST), "n": list(N_LIST), "bump": design["bump"],
+            "sources": design.get("sources"), "ir_summary": design.get("ir_summary"),
             "label_flat": flat, "pattern_cells": list(pattern.shape),
             "zero_current_a": design["zero_current_a"],
             "hotspot_grid": em_core.hotspot_grid(design["geometry"]["die"], pattern.shape[0]),
@@ -317,15 +344,16 @@ def build_checks(result):
     ]
     cons = result["conservation"]
     off = [c for c in cons if abs(c["ratio"] - 1) > CONSERVATION_TOLERANCE]
+    a2_failed = not cons or bool(off)
     checks.append(
         {
             "id": "A2", "title": f"Via currents add up to the {w['current']}",
-            "passed": bool(cons) and not off,
+            "passed": not a2_failed,
             "detail": (
                 "; ".join(f"{c['pair']}: {c['ratio']:.4f}" for c in cons)
                 + f" (sum of via current / {w['current']}"
                 + (" (VDD's total current, power / 1.1 V)" if _net_type(result) == "ground" else "")
-                + f"; need 1 +/- {CONSERVATION_TOLERANCE}). {via_note(result)} {power_source_sentence(result)}"
+                + f"; need 1 +/- {CONSERVATION_TOLERANCE}). {via_note(result, a2_failed)} {power_source_sentence(result)}"
             )
             if cons else "no via rows found.",
         }
@@ -354,12 +382,58 @@ def _top_dead(result):
     return top, g is not None and g["total"] > 0 and g["nonzero"] == 0
 
 
+def _layers_text(sources):
+    layers = sorted(sources["by_layer"].items())
+    if len(layers) > 1:
+        return ", ".join(f"{layer} ({n})" for layer, n in layers)
+    return layers[0][0] if layers else "no layer"
+
+
+def _sources_clause(sources):
+    """Source count from PDNSim's exported circuit; empty when the run did not export it."""
+    if sources is None:
+        return ""
+    return f"{sources['total']} nodes on {_layers_text(sources)} were supply points (counted from PDNSim's exported circuit)"
+
+
+WHAT_IF_END = "This is a what-if, not a real pad or bump layout; it says nothing about which layout is right."
+
+
+def _nopin_text(result):
+    a, d = result["assumptions"], result["design"]
+    removed = f"the design's own {d['net']} pin was removed for this run ({d.get('pins_removed') or 0} removed)"
+    clause = _sources_clause(a.get("sources"))
+    if a["bump"]:
+        text = (f"What-if supply layout: {removed}, so PDNSim used its default bump pattern of {a['bump']['x_pitch_um']:g} um pitch "
+                f"and {a['bump']['size_um']:g} um size")
+        return text + (f"; {clause}." if clause else ".")
+    text = f"What-if supply layout: {removed}, but PDNSim printed no bump pattern, so what it used as supply is not identified from its messages"
+    return text + (f"; {clause}" if clause else "") + ". Treat this run with caution."
+
+
+def _quad_text(result):
+    a, d = result["assumptions"], result["design"]
+    points = [[x, y] for _, x, y in a["sources"]["points_um"]] if a.get("sources") else (d.get("vsrc_points_um") or [])
+    shown = "; ".join(f"({x:.2f}, {y:.2f})" for x, y in points[:6]) + (f"; and {len(points) - 6} more" if len(points) > 6 else "")
+    where = f" on {_layers_text(a['sources'])}" if a.get("sources") else ""
+    removed = (f"The design's own {d['net']} pin was removed ({d['pins_removed']} removed) and" if d.get("pins_removed")
+               else f"The design has no {d['net']} pin, so none was removed, and")
+    return (
+        f"What-if, deliberately pad-limited: {len(points)} supply points at {shown} um{where}, nearest the quadrant centres. "
+        f"{removed} PDNSim was given these points instead."
+    )
+
+
 def supply_sentence(result):
     a, die = result["assumptions"], result["design"]["die_um"]
     w, h = die[2] - die[0], die[3] - die[1]
     top, dead = _top_dead(result)
     bump = a["bump"]
     words = _words(result)
+    if _supply(result) == "nopin":
+        return f"{_nopin_text(result)} {WHAT_IF_END}"
+    if _supply(result) == "quad":
+        return f"{_quad_text(result)} {WHAT_IF_END}"
     if bump and bump["size_um"] < max(w, h):
         text = f"PDNSim assumed a bump pattern of {bump['x_pitch_um']:g} um pitch and {bump['size_um']:g} um size."
         text += (f" {top} carries no current." if dead
@@ -374,7 +448,8 @@ def supply_sentence(result):
             text = f"PDNSim assumed a {bump['size_um']:g} um bump, larger than the die, so {words['to']} reaches the whole die."
     else:
         text = _pin_supply_text(result, top, dead)
-    return text + " This is PDNSim's supply model, not a real pad or bump layout."
+    clause = _sources_clause(a.get("sources"))
+    return text + (f" {clause[0].upper()}{clause[1:]}." if clause else "") + " This is PDNSim's supply model, not a real pad or bump layout."
 
 
 def _pin_supply_text(result, top, dead):
@@ -406,15 +481,14 @@ def _pin_supply_text(result, top, dead):
 
 
 def supply_dependence_sentence(result):
-    d = result["design"]
-    head = "Which pieces rank worst depends on this supply model."
-    if d.get("name") == "nangate45/ibex" and d.get("net", "VDD") == "VDD" and _scale(result) == 1:
-        return (
-            f"{head} In a one-off check on ibex VDD with its pin removed, PDNSim fell back to a bump pattern and the worst IR "
-            "drop rose from 1.0% to 18.9% (reviewer's check; the tool does not repeat it)."
-        )
-    label = f"{d.get('name', 'this design')} {d.get('net', 'VDD')}" + ("" if _scale(result) == 1 else f" at {_scale(result):g}x activity")
-    return f"{head} The pin-removal check was done on nangate45/ibex VDD only; not checked for {label}."
+    d, ir = result["design"], result["assumptions"].get("ir_summary")
+    scenario = {"design": "the design's own supply", "nopin": f"a what-if layout with the design's own {d.get('net', 'VDD')} pin removed",
+                "quad": "a what-if layout with supply points near the die quadrant centres"}[_supply(result)]
+    drop = f"; worst IR drop here {ir['drop_pct']:.2f}% (from PDNSim's report)" if ir else ""
+    return (
+        f"Which pieces rank worst can depend on where current {_words(result)['flow']} the grid. This run uses {scenario}{drop}. How far the top "
+        "wires and vias move under other what-if layouts is shown by em_compare.py when such runs exist."
+    )
 
 
 def resolution_sentence(result):
@@ -509,8 +583,10 @@ def build_answers(result):
             "metal may be inside a cell, which this report cannot see."
         )
     for c in result["checks"]:
-        if c["id"] in ("A1a", "A2") and not c["passed"]:
-            out.append(f"Caution: check {c['id']} failed, so the currents here should not be trusted. {c['detail']}")
+        if c["id"] == "A2" and not c["passed"]:
+            out.append(a2_caution(result, c))
+        elif c["id"] == "A1a" and not c["passed"]:
+            out.append(f"Caution: check A1a failed, so the currents here should not be trusted. {c['detail']}")
     for layer_name, g in sorted(result["grid_rows"].items()):
         if g["total"] > 0 and g["nonzero"] == 0:
             out.append(

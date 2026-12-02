@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -378,7 +379,8 @@ class TestRank(unittest.TestCase):
 
 
 def _result(grid_rows=None, die=(0, 0, 36.7, 36.7), bump=None, pin_a=1e-6, wire_a=1e-5, name="nangate45/gcd", net="VDD",
-            net_type="power", scale=1.0, command=None, supply_pins=None):
+            net_type="power", scale=1.0, command=None, supply_pins=None, supply="design", pins_removed=None, sources=None,
+            ir_summary=None, vsrc_points=None):
     unit = {"id": "w0", "kind": "wire", "layer": "metal1", "rank": 1, "x": 1.0, "y": 2.0, "j_ma_cm2": 0.1, "current_a": 1e-5,
             "share": 0.05}
     scen = {"dt_c": 5, "ea_ev": 0.7, "n": 1, "classes": {"wire": {"changed": False}}}
@@ -387,11 +389,12 @@ def _result(grid_rows=None, die=(0, 0, 36.7, 36.7), bump=None, pin_a=1e-6, wire_
         "pin_stats": {"count": 2, "max_a": pin_a, "sum_a": 2e-6, "max_pin_layer_a": pin_a}, "pin_count_share": 0.1,
         "max_wire_pin_layer_a": wire_a,
         "checks": [], "design": {"die_um": list(die), "n_nonzero_rows": 100, "n_unmatched_rows": 0, "name": name, "net": net,
-                   "net_type": net_type, "activity_scale": scale, "activity_command": command,
+                   "net_type": net_type, "activity_scale": scale, "activity_command": command, "supply": supply,
+                   "pins_removed": pins_removed, "vsrc_points_um": vsrc_points,
                    "power_source": {"file": "power_report.txt", "digits": 9}},
         "via_match": {"matched_current_share": 1.0, "duplicate_rows": 0}, "conservation": [{"pair": "a-b", "ratio": 1.0}],
         "pin_current_share": 0.5,
-        "assumptions": {"bump": bump, "label_flat": False, "top_layer": "metal4", "zero_current_a": 3e-12, "hotspot_grid": 8,
+        "assumptions": {"bump": bump, "sources": sources, "ir_summary": ir_summary, "label_flat": False, "top_layer": "metal4", "zero_current_a": 3e-12, "hotspot_grid": 8,
                         "pattern_cells": [64, 64],
                         "supply_pins": supply_pins or {"pins": [], "n_top_wires": 11, "n_top_wires_overlapped": 0}},
     }
@@ -711,20 +714,114 @@ class TestSupplySentence(unittest.TestCase):
         html = em_ranking.build_html(em_ranking.rank(synthetic_design(), np.zeros((64, 64))))
         self.assertNotIn("not supply points", html)
 
-    def test_dependence_sentence_is_scoped_to_the_ibex_vdd_check(self):
-        ibex = em_ranking.supply_dependence_sentence(_result(name="nangate45/ibex"))
-        self.assertIn("Which pieces rank worst depends on this supply model.", ibex)
-        self.assertIn("one-off check on ibex VDD with its pin removed, PDNSim fell back to a bump pattern and the worst IR drop rose from 1.0% to 18.9% "
-                      "(reviewer's check; the tool does not repeat it)", ibex)
-        for r, label in ((_result(name="nangate45/swerv"), "nangate45/swerv VDD"), (_result(name="nangate45/ibex", net="VSS", net_type="ground"), "nangate45/ibex VSS"),
-                         (_result(name="nangate45/ibex", scale=0.5), "nangate45/ibex VDD at 0.5x activity")):
-            text = em_ranking.supply_dependence_sentence(r)
-            self.assertIn(f"not checked for {label}", text)
-            self.assertNotIn("18.9%", text)
+    def test_dependence_sentence_names_the_scenario_and_the_drop_and_keeps_no_one_off_figure(self):
+        ir = {"worst_drop_v": 0.0112, "drop_pct": 1.02, "max_current_a": 1.9e-3}
+        design = em_ranking.supply_dependence_sentence(_result(name="nangate45/ibex", ir_summary=ir))
+        self.assertEqual(design, (
+            "Which pieces rank worst can depend on where current enters the grid. This run uses the design's own supply; worst IR "
+            "drop here 1.02% (from PDNSim's report). How far the top wires and vias move under other what-if layouts is shown by "
+            "em_compare.py when such runs exist."))
+        for supply in ("design", "nopin", "quad"):
+            for name in ("nangate45/ibex", "nangate45/swerv"):
+                text = em_ranking.supply_dependence_sentence(_result(name=name, supply=supply, ir_summary=ir))
+                self.assertNotIn("18.9", text)
+                self.assertNotIn("reviewer", text)
+        self.assertIn("pin removed", em_ranking.supply_dependence_sentence(_result(supply="nopin", ir_summary=ir)))
+        self.assertIn("quadrant", em_ranking.supply_dependence_sentence(_result(supply="quad", ir_summary=ir)))
+        self.assertNotIn("worst IR drop", em_ranking.supply_dependence_sentence(_result()))
 
     def test_limits_list_carries_the_dependence_sentence(self):
         text = em_ranking.build_html(em_ranking.rank(synthetic_design(), np.zeros((64, 64))))
-        self.assertIn("Which pieces rank worst depends on this supply model.", text)
+        self.assertIn("Which pieces rank worst can depend on where current enters the grid.", text)
+
+
+SOURCES_240 = {"total": 240, "by_layer": {"metal7": 240}, "points_um": []}
+QUAD_SOURCES = {"total": 2, "by_layer": {"metal4": 2}, "points_um": [["metal4", 17.14, 5.6], ["metal4", 17.14, 28.0]]}
+
+
+class TestSupplyLayouts(unittest.TestCase):
+    def _nopin(self, **kw):
+        return _result({"metal7": {"total": 11, "nonzero": 11}}, name="nangate45/ibex", supply="nopin", pins_removed=1, **kw)
+
+    def test_nopin_with_a_bump_line_says_what_was_removed_and_counts_the_points(self):
+        sources = {"total": 18, "by_layer": {"metal7": 18}, "points_um": []}
+        text = em_ranking.supply_sentence(self._nopin(bump=BUMP, sources=sources))
+        self.assertEqual(text, (
+            "What-if supply layout: the design's own VDD pin was removed for this run (1 removed), so PDNSim used its default bump "
+            "pattern of 140 um pitch and 70 um size; 18 nodes on metal7 were supply points (counted from PDNSim's exported "
+            "circuit). This is a what-if, not a real pad or bump layout; it says nothing about which layout is right."))
+
+    def test_nopin_without_a_bump_line_says_so_and_cautions(self):
+        text = em_ranking.supply_sentence(self._nopin())
+        self.assertIn("removed for this run (1 removed), but PDNSim printed no bump pattern", text)
+        self.assertIn("Treat this run with caution.", text)
+        self.assertNotIn("used its default bump pattern", text)
+
+    def test_quad_never_uses_the_pin_text_even_when_the_geometry_still_holds_the_pin(self):
+        r = _result({"metal4": {"total": 11, "nonzero": 0}}, supply="quad", pins_removed=1, sources=QUAD_SOURCES, supply_pins=PIN_COVERING)
+        text = em_ranking.supply_sentence(r)
+        self.assertEqual(text, (
+            "What-if, deliberately pad-limited: 2 supply points at (17.14, 5.60); (17.14, 28.00) um on metal4, nearest the quadrant "
+            "centres. The design's own VDD pin was removed (1 removed) and PDNSim was given these points instead. This is a "
+            "what-if, not a real pad or bump layout; it says nothing about which layout is right."))
+        self.assertNotIn("used the design's own", text)
+
+    def test_quad_on_a_design_without_the_pin_says_so_instead_of_claiming_a_removal(self):
+        r = _result({"metal4": {"total": 11, "nonzero": 0}}, supply="quad", pins_removed=0, sources=QUAD_SOURCES)
+        text = em_ranking.supply_sentence(r)
+        self.assertIn("The design has no VDD pin, so none was removed, and PDNSim was given these points instead.", text)
+        self.assertNotIn("was removed (0 removed)", text)
+
+    def test_dependence_sentence_says_leaves_for_the_ground_net(self):
+        ground = em_ranking.supply_dependence_sentence(_result(net="VSS", net_type="ground"))
+        self.assertIn("can depend on where current leaves the grid.", ground)
+        self.assertNotIn("enters", ground)
+        self.assertIn("where current enters the grid.", em_ranking.supply_dependence_sentence(_result()))
+
+    def test_quad_without_an_exported_circuit_names_the_requested_points(self):
+        r = _result(supply="quad", pins_removed=0, vsrc_points=[[1.0, 2.0]])
+        self.assertIn("1 supply points at (1.00, 2.00) um, nearest", em_ranking.supply_sentence(r))
+
+    def test_every_what_if_sentence_says_what_if_and_none_claims_more(self):
+        cases = [self._nopin(bump=BUMP), self._nopin(), _result(supply="quad", sources=QUAD_SOURCES, pins_removed=1)]
+        for r in cases:
+            for text in (em_ranking.supply_sentence(r), em_ranking.supply_dependence_sentence(r)):
+                for word in ("realistic", "lifetime", "signoff"):
+                    self.assertNotIn(word, text)
+            self.assertIn("what-if", em_ranking.supply_sentence(r))
+            self.assertEqual(em_ranking.supply_sentence(r).count("not a real pad or bump layout"), 1)
+        self.assertNotIn("what-if", em_ranking.supply_sentence(_result()))
+
+    def test_design_run_adds_the_source_count_only_when_the_circuit_was_exported(self):
+        plain = em_ranking.supply_sentence(_result({"metal4": {"total": 11, "nonzero": 0}}))
+        counted = em_ranking.supply_sentence(_result({"metal4": {"total": 11, "nonzero": 0}}, sources=SOURCES_240))
+        self.assertNotIn("supply points (counted", plain)
+        self.assertIn("240 nodes on metal7 were supply points (counted from PDNSim's exported circuit). This is PDNSim's supply model", counted)
+
+    def test_reviewer_notes_are_not_given_to_a_pin_removed_ibex_run(self):
+        reviewed = _result(name="nangate45/ibex")
+        self.assertNotIn("not checked for", em_ranking.pin_link_caveat(reviewed))
+        self.assertNotIn("not checked for", em_ranking.balance_note(reviewed))
+        for supply in ("nopin", "quad"):
+            r = _result(name="nangate45/ibex", supply=supply)
+            self.assertIn(f"not checked for nangate45/ibex VDD with the {supply} what-if supply", em_ranking.pin_link_caveat(r))
+            self.assertIn(f"with the {supply} what-if supply", em_ranking.balance_note(r))
+
+    def test_old_ranking_without_supply_counts_as_the_design_supply(self):
+        r = _result()
+        del r["design"]["supply"]
+        self.assertEqual(em_ranking.supply_sentence(r), em_ranking.supply_sentence(_result()))
+
+    def test_rank_copies_supply_fields_sources_and_ir_summary(self):
+        design = synthetic_design()
+        design.update({"sources": SOURCES_240, "ir_summary": {"worst_drop_v": 0.1, "drop_pct": 2.0, "max_current_a": 1e-3}})
+        design["meta"] = dict(design["meta"], supply="nopin", pins_removed=1, vsrc_points_um=None)
+        out = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertEqual((out["design"]["supply"], out["design"]["pins_removed"]), ("nopin", 1))
+        self.assertEqual(out["assumptions"]["sources"]["total"], 240)
+        self.assertEqual(out["assumptions"]["ir_summary"]["drop_pct"], 2.0)
+        self.assertIn("What-if supply layout", " ".join(out["answers"]))
+        json.dumps(out["design"], allow_nan=False)
 
 
 PIN_COVERING = {"pins": [{"name": "VDD", "n_shapes": 8, "n_top_shapes": 8}], "n_top_wires": 8, "n_top_wires_overlapped": 8}
@@ -815,6 +912,60 @@ class TestChecks(unittest.TestCase):
         r = _result()
         c = {c["id"]: c for c in em_ranking.build_checks(r)}["A2"]
         self.assertIn("does not test the supply model", c["detail"])
+
+
+class TestA2WhatIf(unittest.TestCase):
+    def _run(self, supply, ratio, name="nangate45/ibex", **kw):
+        r = _result(name=name, supply=supply, pins_removed=1 if supply != "design" else None, **kw)
+        r["conservation"] = [{"pair": "metal1-metal4", "ratio": ratio}]
+        r["checks"] = em_ranking.build_checks(r)
+        return r
+
+    def _cautions(self, r):
+        return [s for s in em_ranking.build_answers(r) if "A2" in s]
+
+    def test_a_failed_a2_on_a_what_if_run_explains_the_unsigned_sum_and_never_says_untrusted(self):
+        r = self._run("nopin", 1.06119)
+        (text,) = self._cautions(r)
+        self.assertIn("Check A2 (via currents add up to the supply current) failed: it adds via currents without sign, and under "
+                      "this what-if supply some via stacks carry current upward and back down, so the sum exceeds the supply current.", text)
+        self.assertIn("found the signed net current through every layer pair equal to the supply current and reproduced em.rpt's "
+                      "via currents within 1%. This tool does not compute the signed check.", text)
+        self.assertIn("metal1-metal4: 1.0612", text)
+        self.assertNotIn("should not be trusted", text)
+        self.assertNotIn("That check was not made", text)
+        self.assertEqual({c["id"]: em_ranking._status(c) for c in r["checks"]}["A2"], "FAIL")
+
+    def test_the_same_caution_says_the_check_was_not_made_for_an_unreviewed_run(self):
+        (text,) = self._cautions(self._run("quad", 1.2, name="nangate45/gcd"))
+        self.assertIn("That check was not made for this run.", text)
+        self.assertNotIn("should not be trusted", text)
+
+    def test_a_failed_a2_on_the_design_run_keeps_the_old_caution(self):
+        (text,) = self._cautions(self._run("design", 1.2))
+        self.assertIn("Caution: check A2 failed, so the currents here should not be trusted.", text)
+
+    def test_a_failed_a1a_keeps_the_old_caution_on_a_what_if_run(self):
+        r = self._run("nopin", 1.0)
+        r["via_match"] = {"matched_current_share": 0.5, "duplicate_rows": 0}
+        r["checks"] = em_ranking.build_checks(r)
+        self.assertTrue(any("Caution: check A1a failed, so the currents here should not be trusted." in s for s in em_ranking.build_answers(r)))
+
+    def test_via_note_is_direction_neutral_for_what_if_runs(self):
+        failed = em_ranking.via_note(_result(supply="nopin"), True)
+        self.assertEqual(failed, "Load current passes through each via level; under this what-if supply some stacks carry current "
+                                 "upward and back down (see check A2).")
+        passing = em_ranking.via_note(_result(supply="quad"), False)
+        self.assertEqual(passing, "Load current passes through each via level; under this what-if supply some stacks can carry "
+                                  "current upward and back down.")
+        self.assertNotIn("downward through", failed + passing)
+        self.assertIn("Load current passes downward through each via level", em_ranking.via_note(_result()))
+
+    def test_the_a2_detail_of_a_failing_what_if_run_carries_the_neutral_note(self):
+        detail = {c["id"]: c for c in self._run("nopin", 1.06)["checks"]}["A2"]["detail"]
+        self.assertIn("some stacks carry current upward and back down (see check A2).", detail)
+        ok = {c["id"]: c for c in self._run("nopin", 1.0)["checks"]}["A2"]["detail"]
+        self.assertIn("some stacks can carry current upward and back down.", ok)
 
 
 class TestPinShare(unittest.TestCase):
@@ -970,15 +1121,16 @@ class TestExtractErrors(unittest.TestCase):
         self.assertIn("No clock constraints", str(cm.exception))
         self.assertFalse(os.path.exists(self.out))
 
-    def _failing_run(self, net="VSS", scale=1.0):
+    def _failing_run(self, net="VSS", scale=1.0, supply="design"):
         def fake_run(cmd, **kwargs):
+            self.last_cmd = cmd
             with open(os.path.join(self.out, "ir_report.txt"), "w") as f:
                 f.write("a\n[ERROR] net NOPE not found\n")
             return subprocess.CompletedProcess(cmd, 1, "", "")
 
         with mock.patch.object(extract_em_segments.subprocess, "run", side_effect=fake_run):
             with self.assertRaises(SystemExit) as cm:
-                extract_em_segments.run_design("nangate45/gcd", "base", net, self.out, scale)
+                extract_em_segments.run_design("nangate45/gcd", "base", net, self.out, scale, supply)
         with open(os.path.join(self.out, "run.tcl")) as f:
             return str(cm.exception), f.read()
 
@@ -1037,6 +1189,149 @@ class TestExtractErrors(unittest.TestCase):
         self.assertEqual(names, ["nangate45_gcd_base", "nangate45_gcd_base_VSS", "nangate45_gcd_base_act0.5", "nangate45_gcd_base_VSS_act2"])
         self.assertTrue(extract_em_segments.default_out_dir("nangate45/gcd", "base", "VDD", 1.0).endswith("experiments/em/nangate45_gcd_base"))
 
+    def test_default_out_dir_names_for_each_supply(self):
+        names = [os.path.basename(extract_em_segments.default_out_dir("nangate45/ibex", "base", "VDD", 1.0, s)) for s in ("design", "nopin", "quad")]
+        self.assertEqual(names, ["nangate45_ibex_base", "nangate45_ibex_base_nopin", "nangate45_ibex_base_quad"])
+        self.assertEqual(os.path.basename(extract_em_segments.default_out_dir("nangate45/ibex", "base", "VSS", 0.5, "nopin")),
+                         "nangate45_ibex_base_VSS_act0.5_nopin")
+        self.assertEqual(os.path.basename(extract_em_segments.default_out_dir("nangate45/ibex", "base", "VDD", 1.0)), "nangate45_ibex_base")
+
+    def test_unknown_supply_stops_before_docker(self):
+        self._results(sdc=True)
+        with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+            with self.assertRaises(SystemExit) as cm:
+                extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "bumps")
+        run.assert_not_called()
+        self.assertIn("--supply must be one of", str(cm.exception))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_scenario_tcl_removes_the_pin_after_the_power_report_and_adds_vsrc_only_for_quad(self):
+        self._results(sdc=True)
+        _, design = self._failing_run("VDD", 1.0, "design")
+        self.assertNotIn("getBTerms", design)
+        self.assertNotIn("-vsrc", design)
+        for supply in ("design", "nopin", "quad"):
+            _, tcl = self._failing_run("VDD", 1.0, supply)
+            self.assertIn("write_pg_spice -net VDD", tcl)
+            self.assertLess(tcl.index("analyze_power_grid"), tcl.index("write_pg_spice"))
+            self.assertTrue(tcl.rstrip().endswith("exit"))
+            if supply == "design":
+                continue
+            self.assertIn("set net [[ord::get_db_block] findNet VDD]; set bts [$net getBTerms]; foreach bt $bts {odb::dbBTerm_destroy $bt}; "
+                          'puts "\\[em\\] removed [llength $bts] block pins of VDD"', tcl)
+            self.assertLess(tcl.index("report_power"), tcl.index("getBTerms"))
+            self.assertLess(tcl.index("getBTerms"), tcl.index("set_pdnsim_net_voltage"))
+            self.assertLess(tcl.index("set_pdnsim_net_voltage"), tcl.index("analyze_power_grid"))
+            self.assertEqual("-vsrc" in tcl, supply == "quad")
+        self.assertIn("analyze_power_grid -net VDD -enable_em -em_outfile /out/em.rpt -vsrc /out/vsrc.loc\n", tcl)
+        self.assertIn("write_pg_spice -net VDD -vsrc /out/vsrc.loc /tmp/pg.sp\n", tcl)
+        self.assertNotIn("-source_type", tcl)
+
+    def test_container_script_runs_geometry_before_the_analysis_and_builds_vsrc_only_for_quad(self):
+        self._results(sdc=True)
+        for supply in ("design", "nopin", "quad"):
+            self._failing_run("VDD", 1.0, supply)
+            script = self.last_cmd[-1]
+            self.assertLess(script.index("--geometry"), script.index("/out/run.tcl"))
+            self.assertTrue(script.endswith("grep '^V' /tmp/pg.sp > /out/sources.txt"))
+            self.assertEqual("--make-vsrc" in script, supply == "quad")
+            if supply == "quad":
+                self.assertLess(script.index("--geometry"), script.index("--make-vsrc"))
+                self.assertLess(script.index("--make-vsrc"), script.index("/out/run.tcl"))
+
+    def _ok_run(self, supply, removed_line=True, net="VDD", removed=1):
+        self.out = os.path.join(self.tmp.name, f"out_{supply}")
+
+        def fake_run(cmd, **kwargs):
+            for name in ("em.rpt", "geometry.json", "sources.txt"):
+                open(os.path.join(self.out, name), "w").close()
+            with open(os.path.join(self.out, "ir_report.txt"), "w") as f:
+                f.write(f"[em] removed {removed} block pins of VDD\n" if removed_line else "nothing\n")
+            with open(os.path.join(self.out, "vsrc.loc"), "w") as f:
+                f.write("17.1400,5.6000,1,1.1\n17.1400,28.0000,1,1.1\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(extract_em_segments.subprocess, "run", side_effect=fake_run):
+            extract_em_segments.run_design("nangate45/gcd", "base", net, self.out, 1.0, supply)
+        with open(os.path.join(self.out, "meta.json")) as f:
+            return json.load(f)
+
+    def test_meta_records_supply_pins_removed_points_commands_and_dbu(self):
+        self._results(sdc=True)
+        design = self._ok_run("design")
+        self.assertEqual((design["supply"], design["pins_removed"], design["vsrc_points_um"], design["supply_commands"], design["dbu"]),
+                         ("design", 0, None, [], 2000))
+        nopin = self._ok_run("nopin")
+        self.assertEqual((nopin["supply"], nopin["pins_removed"], nopin["vsrc_points_um"], len(nopin["supply_commands"])), ("nopin", 1, None, 1))
+        quad = self._ok_run("quad")
+        self.assertEqual((quad["supply"], quad["pins_removed"], quad["vsrc_points_um"]), ("quad", 1, [[17.14, 5.6], [17.14, 28.0]]))
+        self.assertEqual(len(quad["supply_commands"]), 1)
+        self.assertIn("odb::dbBTerm_destroy", quad["supply_commands"][0])
+        self.assertNotIn("analyze_power_grid", quad["supply_commands"][0])
+
+    def test_nopin_is_refused_for_a_design_without_the_pin_and_leaves_no_files(self):
+        self._results(sdc=True)
+        with self.assertRaises(SystemExit) as cm:
+            self._ok_run("nopin", removed=0)
+        self.assertIn("has no VDD pin", str(cm.exception))
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_quad_is_still_allowed_for_a_design_without_the_pin(self):
+        self._results(sdc=True)
+        quad = self._ok_run("quad", removed=0)
+        self.assertEqual((quad["supply"], quad["pins_removed"]), ("quad", 0))
+
+    def test_a_refused_nopin_run_keeps_files_that_are_not_its_own(self):
+        self._results(sdc=True)
+        self.out = os.path.join(self.tmp.name, "out_nopin")
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, "notes.txt"), "w") as f:
+            f.write("mine")
+        with self.assertRaises(SystemExit):
+            self._ok_run("nopin", removed=0)
+        self.assertEqual(os.listdir(self.out), ["notes.txt"])
+
+    def test_a_pin_removing_run_without_the_removed_line_fails_loudly(self):
+        self._results(sdc=True)
+        with self.assertRaises(SystemExit) as cm:
+            self._ok_run("nopin", removed_line=False)
+        self.assertIn("pin removal did not run", str(cm.exception))
+
+    def test_the_guard_refuses_a_different_supply_and_leaves_every_file_unchanged(self):
+        self._results(sdc=True)
+        cases = (({}, "nopin"), ({"supply": "nopin"}, "design"), ({"supply": "nopin"}, "quad"), ({"supply": "quad"}, "nopin"))
+        for held, supply in cases:
+            files = self._held_run(**held)
+            with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+                with self.assertRaises(SystemExit) as cm:
+                    extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, supply)
+            run.assert_not_called()
+            self.assertIn(f"supply {supply}", str(cm.exception))
+            for name, text in files.items():
+                with open(os.path.join(self.out, name)) as f:
+                    self.assertEqual(f.read(), text)
+            shutil.rmtree(self.out)
+
+    def test_old_meta_without_supply_may_be_repeated_as_design(self):
+        self._results(sdc=True)
+        self._held_run()
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.object(extract_em_segments.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit) as cm:
+                extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "design")
+        self.assertIn("Extraction failed", str(cm.exception))
+
+    def test_a_failed_run_also_removes_stale_sources_and_vsrc(self):
+        self._results(sdc=True)
+        os.makedirs(self.out)
+        for name in ("sources.txt", "vsrc.loc"):
+            open(os.path.join(self.out, name), "w").close()
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        with mock.patch.object(extract_em_segments.subprocess, "run", return_value=failed):
+            with self.assertRaises(SystemExit):
+                extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out)
+        self.assertFalse(any(os.path.exists(os.path.join(self.out, n)) for n in ("sources.txt", "vsrc.loc")))
+
     def _held_run(self, **meta):
         os.makedirs(self.out)
         base = {"design": "nangate45/gcd", "tag": "base", "net": "VDD", "voltage": 1.1}
@@ -1083,7 +1378,7 @@ class TestExtractErrors(unittest.TestCase):
         self._results(sdc=True)
 
         def fake_run(cmd, **kwargs):
-            for name in ("em.rpt", "ir_report.txt", "geometry.json"):
+            for name in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt"):
                 open(os.path.join(self.out, name), "w").close()
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
@@ -1151,6 +1446,79 @@ class TestExtractErrors(unittest.TestCase):
             f.write("".join(f"line{i}\n" for i in range(20)))
         self.assertEqual(extract_em_segments._tail(p, 2), "line18\nline19")
         self.assertIn("was not written", extract_em_segments._tail(os.path.join(self.tmp.name, "none.txt")))
+
+
+class TestQuadPoints(unittest.TestCase):
+    def _geometry(self, wires):
+        return {"die": [0, 0, 100, 100], "wires": wires, "vias": [], "pins": []}
+
+    def test_two_vertical_straps_give_the_nearest_point_per_quadrant(self):
+        g = self._geometry([["metal4", 29, 0, 31, 100], ["metal4", 69, 0, 71, 100], ["metal1", 0, 0, 100, 1]])
+        self.assertEqual(em_core.quad_points(g), [[30, 25], [70, 25], [30, 75], [70, 75]])
+
+    def test_one_strap_gives_two_points_after_removing_duplicates(self):
+        g = self._geometry([["metal4", 49, 0, 51, 100]])
+        self.assertEqual(em_core.quad_points(g), [[50, 25], [50, 75]])
+
+    def test_horizontal_straps_clamp_along_the_wire(self):
+        g = self._geometry([["metal7", 40, 9, 60, 11], ["metal7", 40, 89, 60, 91]])
+        self.assertEqual(em_core.quad_points(g), [[40, 10], [60, 10], [40, 90], [60, 90]])
+
+    def test_a_tie_goes_to_the_lowest_wire_index(self):
+        g = self._geometry([["metal4", 19, 0, 21, 100], ["metal4", 29, 0, 31, 100]])
+        self.assertEqual(em_core.quad_points(g)[0], [20, 25])
+
+    def test_only_the_top_layer_counts_and_no_wires_is_an_error(self):
+        g = self._geometry([["metal4", 29, 0, 31, 100], ["metal7", 0, 49, 100, 51]])
+        self.assertEqual(em_core.quad_points(g), [[25, 50], [75, 50]])
+        with self.assertRaises(ValueError):
+            em_core.quad_points(self._geometry([]))
+
+    def test_the_vsrc_file_has_x_y_size_and_voltage_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            geometry, out = os.path.join(tmp, "g.json"), os.path.join(tmp, "vsrc.loc")
+            with open(geometry, "w") as f:
+                json.dump(self._geometry([["metal4", 49, 0, 51, 100]]), f)
+            extract_em_segments.write_vsrc(geometry, 1.1, out)
+            with open(out) as f:
+                self.assertEqual(f.read(), "50.0000,25.0000,1,1.1\n50.0000,75.0000,1,1.1\n")
+
+
+class TestSourcesAndSummary(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _write(self, name, text):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_sources_are_counted_per_layer_and_converted_to_um(self):
+        path = self._write("sources.txt", "V0 Node_metal7_480000_9800 0 DC 1.100000\nV1 Node_metal7_480000_19600 0 DC 1.100000\n"
+                                          "V2 Node_metal4_34280_11200 0 DC 1.100000\n")
+        out = em_core.parse_sources(path, 2000)
+        self.assertEqual((out["total"], out["by_layer"]), (3, {"metal7": 2, "metal4": 1}))
+        self.assertEqual(out["points_um"][0], ["metal7", 240.0, 4.9])
+        self.assertEqual(out["points_um"][2], ["metal4", 17.14, 5.6])
+
+    def test_absent_file_is_none_and_an_empty_file_is_zero_points(self):
+        self.assertIsNone(em_core.parse_sources(os.path.join(self.tmp.name, "none.txt"), 2000))
+        self.assertEqual(em_core.parse_sources(self._write("e.txt", ""), 2000), {"total": 0, "by_layer": {}, "points_um": []})
+
+    def test_a_line_that_is_not_a_source_fails_loudly(self):
+        with self.assertRaises(ValueError):
+            em_core.parse_sources(self._write("bad.txt", "R0 a b R=1\n"), 2000)
+
+    def test_ir_summary_reads_the_three_lines(self):
+        path = self._write("ir.txt", "Worstcase voltage: 1.09e+00 V\nWorstcase IR drop: 1.12e-02 V\nPercentage drop  : 1.02 %\n"
+                                     "Maximum current    : 1.93e-03 A\n")
+        self.assertEqual(em_core.parse_ir_summary(path), {"worst_drop_v": 0.0112, "drop_pct": 1.02, "max_current_a": 0.00193})
+
+    def test_ir_summary_is_none_when_the_file_or_a_line_is_missing(self):
+        self.assertIsNone(em_core.parse_ir_summary(os.path.join(self.tmp.name, "none.txt")))
+        self.assertIsNone(em_core.parse_ir_summary(self._write("short.txt", "Worstcase IR drop: 1.12e-02 V\n")))
 
 
 @unittest.skipUnless(os.path.isdir(GCD_DIR), "gcd EM data not present")

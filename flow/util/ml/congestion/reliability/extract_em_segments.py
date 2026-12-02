@@ -5,20 +5,26 @@ Collect what the electromigration ranking needs for one routed design:
                   clock constraints (6_final.sdc) and default switching activity
   power_report.txt  report_power with 9 digits; its Total row is what the current is computed from
   geometry.json   power wire rectangles, via cuts and the net's own block pins (shapes) from the routed database
+  sources.txt     PDNSim's supply points (voltage-source lines of write_pg_spice)
+  vsrc.loc        supply points given to PDNSim (--supply quad only)
 
 From flow/ (needs Docker; reads results/ and platforms/ read-only):
   python3 util/ml/congestion/reliability/extract_em_segments.py --design nangate45/gcd
 
-Output goes to util/ml/congestion/experiments/em/<platform>_<design>_<tag>[_<NET>][_act<scale>]/ (the net
-suffix is left off for VDD, the scale suffix for 1). --net VSS analyses the ground grid; --activity-scale S
-multiplies the input switching activity of the power report by S (default 0.1, duty 0.5). A directory that holds a
-different run is never overwritten.
+Output goes to util/ml/congestion/experiments/em/<platform>_<design>_<tag>[_<NET>][_act<scale>][_nopin|_quad]/ (the net
+suffix is left off for VDD, the scale suffix for 1, the supply suffix for the design's own supply). --net VSS analyses
+the ground grid; --activity-scale S multiplies the input switching activity of the power report by S (default 0.1,
+duty 0.5). --supply nopin removes the net's own block pins in memory before the analysis (PDNSim then uses its default
+bump pattern); --supply quad also gives PDNSim one supply point near each die quadrant centre. Both are what-if layouts;
+the database is never written back. --supply nopin is refused (and its files removed) when the design has no such pin,
+since it would repeat the design's own run. A directory that holds a different run is never overwritten.
 Only nangate45 is set up: its technology file gives metal thickness.
 """
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -29,11 +35,16 @@ PLATFORMS = {
         "lib": "lib/NangateOpenCellLibrary_typical.lib",
         "tech_lef": "lef/NangateOpenCellLibrary.tech.lef",
         "voltage": 1.1,
+        "dbu": 2000,
         "nets": {"VDD": 1.1, "VSS": 0.0},
     }
 }
 DEFAULT_ACTIVITY = 0.1
 DEFAULT_DUTY = 0.5
+SUPPLY_SUFFIX = {"design": "", "nopin": "_nopin", "quad": "_quad"}
+VSRC_SIZE_UM = 1.0  # a point snaps to the nearest top-layer node; this size window keeps it to one node
+OUTPUT_FILES = ("em.rpt", "ir_report.txt", "power_report.txt", "geometry.json", "geometry.log", "meta.json", "ranking.json", "report.html",
+                "run.tcl", "sources.txt", "vsrc.loc")
 _OPENROAD = "B=$(command -v openroad || echo /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad); "
 
 
@@ -75,6 +86,17 @@ def extract_geometry(odb_path: str, net_name: str, out_path: str) -> None:
     print(f"[em] geometry: {len(wires)} wire shapes, {len(vias)} vias, {len(pins)} pins -> {out_path}")
 
 
+def write_vsrc(geometry_path: str, net_voltage: float, out_path: str) -> None:
+    """Runs in the container with python3: one supply point per die quadrant, as lines `x,y,size,voltage` in um."""
+    sys.path.insert(0, _HERE)
+    import em_core
+
+    points = em_core.quad_points(em_core.read_json(geometry_path))
+    with open(out_path, "w") as f:
+        f.writelines(f"{x:.4f},{y:.4f},{VSRC_SIZE_UM:g},{net_voltage:g}\n" for x, y in points)
+    print(f"[em] {len(points)} supply points -> {out_path}")
+
+
 def _tail(path: str, n: int = 8) -> str:
     if not os.path.exists(path):
         return f"({path} was not written)"
@@ -82,25 +104,33 @@ def _tail(path: str, n: int = 8) -> str:
         return "".join(f.readlines()[-n:]).rstrip()
 
 
-def default_out_dir(design: str, tag: str, net: str, scale: float) -> str:
-    name = design.replace("/", "_") + f"_{tag}" + ("" if net == "VDD" else f"_{net}") + ("" if scale == 1 else f"_act{scale:g}")
+def default_out_dir(design: str, tag: str, net: str, scale: float, supply: str = "design") -> str:
+    name = (design.replace("/", "_") + f"_{tag}" + ("" if net == "VDD" else f"_{net}") + ("" if scale == 1 else f"_act{scale:g}")
+            + SUPPLY_SUFFIX[supply])
     return os.path.join("util", "ml", "congestion", "experiments", "em", name)
 
 
-def _refuse_other_run(em_core, out_dir: str, design: str, tag: str, net: str, scale: float) -> None:
+def _refuse_other_run(em_core, out_dir: str, design: str, tag: str, net: str, scale: float, supply: str) -> None:
     path = os.path.join(out_dir, "meta.json")
     if not os.path.exists(path):
         return
     old = em_core.read_json(path)
-    held = (old.get("design"), old.get("tag"), old.get("net", "VDD"), old.get("activity_scale", 1.0))
-    if held != (design, tag, net, scale):
+    held = (old.get("design"), old.get("tag"), old.get("net", "VDD"), old.get("activity_scale", 1.0), old.get("supply", "design"))
+    if held != (design, tag, net, scale, supply):
         raise SystemExit(
-            f"{out_dir} holds {held[0]} {held[1]} net {held[2]} activity scale {held[3]:g}; this run is {design} {tag} "
-            f"net {net} activity scale {scale:g}. Give --out-dir for a new directory; nothing was changed."
+            f"{out_dir} holds {held[0]} {held[1]} net {held[2]} activity scale {held[3]:g} supply {held[4]}; this run is "
+            f"{design} {tag} net {net} activity scale {scale:g} supply {supply}. Give --out-dir for a new directory; "
+            "nothing was changed."
         )
 
 
-def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: float = 1.0) -> None:
+def _clear_outputs(out_dir: str) -> None:
+    for name in OUTPUT_FILES:
+        if os.path.exists(os.path.join(out_dir, name)):
+            os.remove(os.path.join(out_dir, name))
+
+
+def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: float = 1.0, supply: str = "design") -> None:
     sys.path.insert(0, _HERE)
     import em_core  # not at the top: the geometry step runs inside OpenROAD
 
@@ -122,30 +152,43 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         raise SystemExit(f"No routed design at {results}")
     if not os.path.exists(os.path.join(results, "6_final.sdc")):
         raise SystemExit(f"No clock constraints at {os.path.join(results, '6_final.sdc')}; power would be wrong without them")
-    _refuse_other_run(em_core, out_dir, design, tag, net, activity_scale)
+    if supply not in SUPPLY_SUFFIX:
+        raise SystemExit(f"--supply must be one of {sorted(SUPPLY_SUFFIX)} (got {supply!r})")
+    _refuse_other_run(em_core, out_dir, design, tag, net, activity_scale, supply)
     os.makedirs(out_dir, exist_ok=True)
     os.chmod(out_dir, 0o777)
-    for stale in ("em.rpt", "ir_report.txt", "power_report.txt", "geometry.json", "geometry.log", "meta.json", "ranking.json", "report.html", "run.tcl"):
-        if os.path.exists(os.path.join(out_dir, stale)):
-            os.remove(os.path.join(out_dir, stale))
+    _clear_outputs(out_dir)
     activity_command = None
     if activity_scale != 1:
         activity_command = f"set_power_activity -input -activity {DEFAULT_ACTIVITY * activity_scale:.6g} -duty {DEFAULT_DUTY:g}"
     net_voltage = spec["nets"][net]
+    vsrc = " -vsrc /out/vsrc.loc" if supply == "quad" else ""
+    analyze = f"analyze_power_grid -net {net} -enable_em -em_outfile /out/em.rpt{vsrc}"
+    write_spice = f"write_pg_spice -net {net}{vsrc} /tmp/pg.sp"
+    supply_commands = []
+    if supply != "design":
+        supply_commands.append(
+            f'set net [[ord::get_db_block] findNet {net}]; set bts [$net getBTerms]; foreach bt $bts {{odb::dbBTerm_destroy $bt}}; '
+            f'puts "\\[em\\] removed [llength $bts] block pins of {net}"'
+        )
     with open(os.path.join(out_dir, "run.tcl"), "w") as f:
         f.write(
             f"read_liberty /plat/{spec['lib']}\nread_db /design/6_final.odb\nread_spef /design/6_final.spef\n"
             "read_sdc /design/6_final.sdc\n"
             + (f"{activity_command}\n" if activity_command else "")
             + "report_power -digits 9 > /out/power_report.txt\n"
+            + (f"{supply_commands[0]}\n" if supply_commands else "")
             # PDNSim ignores a voltage set on the ground net (it reports 0 V either way), so none is written for it
             + (f"set_pdnsim_net_voltage -net {net} -voltage {net_voltage}\n" if net_voltage > 0 else "")
-            + f"analyze_power_grid -net {net} -enable_em -em_outfile /out/em.rpt\nexit\n"
+            + f"{analyze}\n{write_spice}\nexit\n"
         )
+    # geometry reads the .odb from disk, so removing pins in memory leaves it unchanged
     script = (
-        _OPENROAD + "$B -no_init -exit /out/run.tcl > /out/ir_report.txt 2>&1 && "
-        "$B -no_init -python -exit /code/extract_em_segments.py --geometry "
-        f"--odb /design/6_final.odb --net {net} --out /out/geometry.json > /out/geometry.log 2>&1"
+        _OPENROAD + "$B -no_init -python -exit /code/extract_em_segments.py --geometry "
+        f"--odb /design/6_final.odb --net {net} --out /out/geometry.json > /out/geometry.log 2>&1 && "
+        + (f"python3 /code/extract_em_segments.py --make-vsrc --geometry-json /out/geometry.json --net-voltage {net_voltage:g} "
+           "--out /out/vsrc.loc >> /out/geometry.log 2>&1 && " if supply == "quad" else "")
+        + "$B -no_init -exit /out/run.tcl > /out/ir_report.txt 2>&1 && grep '^V' /tmp/pg.sp > /out/sources.txt"
     )
     cmd = [
         "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "PYTHONDONTWRITEBYTECODE=1",
@@ -153,15 +196,32 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         "-v", f"{_HERE}:/code:ro", "-v", f"{os.path.abspath(out_dir)}:/out", IMAGE, "bash", "-c", script,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
-    needed = [os.path.join(out_dir, n) for n in ("em.rpt", "ir_report.txt", "geometry.json")]
+    needed = [os.path.join(out_dir, n) for n in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt")]
     if result.returncode != 0 or not all(os.path.exists(p) for p in needed):
         raise SystemExit(
             f"Extraction failed (exit {result.returncode}). Last lines of ir_report.txt:\n"
             f"{_tail(os.path.join(out_dir, 'ir_report.txt'))}\nLast lines of geometry.log:\n"
             f"{_tail(os.path.join(out_dir, 'geometry.log'))}\n{result.stderr[-500:]}"
         )
+    pins_removed, vsrc_points = 0, None
+    if supply != "design":
+        with open(os.path.join(out_dir, "ir_report.txt")) as f:
+            m = re.search(r"\[em\] removed (\d+) block pins", f.read())
+        if not m:
+            raise SystemExit(f"{out_dir}/ir_report.txt has no '[em] removed' line, so the pin removal did not run")
+        pins_removed = int(m.group(1))
+        if supply == "nopin" and pins_removed == 0:
+            _clear_outputs(out_dir)
+            if not os.listdir(out_dir):
+                os.rmdir(out_dir)
+            raise SystemExit(f"{design} has no {net} pin, so --supply nopin would repeat the design's own run; nothing was written. Use --supply design.")
+    if supply == "quad":
+        with open(os.path.join(out_dir, "vsrc.loc")) as f:
+            vsrc_points = [[float(v) for v in line.split(",")[:2]] for line in f if line.strip()]
     with open(os.path.join(out_dir, "meta.json"), "w") as f:
-        json.dump({"design": design, "tag": tag, "net": net, "voltage": spec["voltage"],
+        json.dump({"design": design, "tag": tag, "net": net, "voltage": spec["voltage"], "dbu": spec["dbu"],
+                   "supply": supply, "pins_removed": pins_removed, "vsrc_points_um": vsrc_points,
+                   "supply_commands": supply_commands,
                    "tech_lef": os.path.join("platforms", platform, spec["tech_lef"]),
                    "net_type": "power" if net_voltage > 0 else "ground", "net_voltage": net_voltage,
                    "supply_voltage": spec["voltage"], "activity_scale": activity_scale,
@@ -176,17 +236,25 @@ def main():
     ap.add_argument("--net", default="VDD")
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--activity-scale", type=float, default=1.0, help="multiply the input switching activity (default 1)")
+    ap.add_argument("--supply", choices=sorted(SUPPLY_SUFFIX), default="design",
+                    help="design (the design's own supply), nopin (its pins removed) or quad (pins removed, four supply points)")
     ap.add_argument("--geometry", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--make-vsrc", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--geometry-json", help=argparse.SUPPRESS)
+    ap.add_argument("--net-voltage", type=float, help=argparse.SUPPRESS)
     ap.add_argument("--odb", help=argparse.SUPPRESS)
     ap.add_argument("--out", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.geometry:
         extract_geometry(args.odb, args.net, args.out)
         return
+    if args.make_vsrc:
+        write_vsrc(args.geometry_json, args.net_voltage, args.out)
+        return
     if not args.design:
         ap.error("give --design")
-    out_dir = args.out_dir or default_out_dir(args.design, args.tag, args.net, args.activity_scale)
-    run_design(args.design, args.tag, args.net, out_dir, args.activity_scale)
+    out_dir = args.out_dir or default_out_dir(args.design, args.tag, args.net, args.activity_scale, args.supply)
+    run_design(args.design, args.tag, args.net, out_dir, args.activity_scale, args.supply)
 
 
 if __name__ == "__main__":

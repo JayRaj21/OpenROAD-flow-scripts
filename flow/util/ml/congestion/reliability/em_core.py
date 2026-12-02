@@ -30,6 +30,7 @@ PROTECTED = ("results", "platforms", "data", "checkpoints")
 PROTECTED_DIRS = tuple(os.path.join(root, name) for root in (FLOW_DIR, CONGESTION_DIR) for name in PROTECTED)
 POWER_REPORT = "power_report.txt"
 IR_REPORT = "ir_report.txt"
+SOURCES = "sources.txt"
 
 
 def read_json(path: str):
@@ -240,6 +241,64 @@ def parse_bump(ir_report_path: str):
     return {"x_pitch_um": float(m.group(1)), "y_pitch_um": float(m.group(2)), "size_um": float(m.group(3))}
 
 
+def parse_ir_summary(ir_report_path: str):
+    """Worst IR drop (V), its percentage and PDNSim's maximum current (A), or None if the file or a line is missing."""
+    if not os.path.exists(ir_report_path):
+        return None
+    with open(ir_report_path) as f:
+        text = f.read()
+    number = r"\s*:\s*([0-9.eE+-]+)"
+    found = [re.search(pattern + number, text) for pattern in ("Worstcase IR drop", "Percentage drop", "Maximum current")]
+    if not all(found):
+        return None
+    return {"worst_drop_v": float(found[0].group(1)), "drop_pct": float(found[1].group(1)), "max_current_a": float(found[2].group(1))}
+
+
+def parse_sources(path: str, dbu: float):
+    """Supply points from the voltage-source lines of write_pg_spice (sources.txt), or None if the file is absent."""
+    if not os.path.exists(path):
+        return None
+    by_layer, points = {}, []
+    with open(path) as f:
+        for line in f:
+            m = re.match(r"V\d+\s+Node_([^_\s]+)_(-?\d+)_(-?\d+)\s", line)
+            if not m:
+                raise ValueError(f"unexpected line in {path}: {line.strip()!r}")
+            by_layer[m.group(1)] = by_layer.get(m.group(1), 0) + 1
+            points.append([m.group(1), int(m.group(2)) / dbu, int(m.group(3)) / dbu])
+    return {"total": len(points), "by_layer": by_layer, "points_um": points}
+
+
+def _layer_index(name: str) -> int:
+    m = re.search(r"(\d+)$", name)
+    return int(m.group(1)) if m else -1
+
+
+def quad_points(geometry: dict) -> list:
+    """One supply point per die quadrant: the spot on the top-layer wire centre lines nearest the quadrant centre."""
+    wires = geometry["wires"]
+    if not wires:
+        raise ValueError("geometry has no wires")
+    top = max((w[0] for w in wires), key=_layer_index)
+    x0, y0, x1, y1 = geometry["die"]
+    w, h = x1 - x0, y1 - y0
+    centres = [(x0 + w / 4, y0 + h / 4), (x0 + 3 * w / 4, y0 + h / 4), (x0 + w / 4, y0 + 3 * h / 4), (x0 + 3 * w / 4, y0 + 3 * h / 4)]
+    points = []
+    for cx, cy in centres:
+        best, best_d = None, None
+        for _, rx0, ry0, rx1, ry1 in (wire for wire in wires if wire[0] == top):
+            if rx1 - rx0 >= ry1 - ry0:
+                p = (min(max(cx, rx0), rx1), (ry0 + ry1) / 2)
+            else:
+                p = ((rx0 + rx1) / 2, min(max(cy, ry0), ry1))
+            d = math.hypot(p[0] - cx, p[1] - cy)
+            if best_d is None or d < best_d:
+                best, best_d = p, d
+        if [best[0], best[1]] not in points:
+            points.append([best[0], best[1]])
+    return points
+
+
 def log_life(j, t_c, n, ea_ev):
     """ln of the lifetime up to a constant that is the same for every unit of one class."""
     return -n * np.log(j) + ea_ev / (BOLTZMANN_EV * (np.asarray(t_c, dtype=float) + KELVIN))
@@ -305,6 +364,7 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
     thickness = parse_thickness(os.path.join(flow_dir, meta["tech_lef"]))
     rows = load_em_rows(os.path.join(directory, "em.rpt"))
     ir_path = os.path.join(directory, IR_REPORT)
+    sources_path = os.path.join(directory, SOURCES)
     power = read_total_power(directory)
     total = total_supply_current(ir_path, meta.get("supply_voltage") if net_type == "ground" else None, power["watts"])
     zero_a = zero_current_threshold(total)
@@ -321,6 +381,8 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
         "total_current_a": total, "power_source": {"file": power["file"], "digits": power["digits"], "watts": power["watts"]},
         "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
         "conservation": current_conservation(rows, total), "bump": parse_bump(ir_path),
+        "sources": parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None,
+        "ir_summary": parse_ir_summary(ir_path),
         "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
                       "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == PIN_LAYER), default=0.0)},
         "via_match": {

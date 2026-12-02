@@ -15,12 +15,27 @@ import em_core  # noqa: E402
 
 def make_run(js, kind="wire", total=1.0, design="t/d", net="VDD", scale=1.0, geometry_key="g", name="run", net_type="power"):
     prefix = "w" if kind == "wire" else "v"
-    units = {f"{prefix}{i}": {"kind": kind, "j": j, "layer": "metal1", "x": float(i), "y": 0.0} for i, j in enumerate(js)}
+    order = sorted(range(len(js)), key=lambda i: -js[i])
+    units = {f"{prefix}{i}": {"kind": kind, "j": j, "layer": "metal1", "x": float(i), "y": 0.0, "rank": order.index(i) + 1}
+             for i, j in enumerate(js)}
     return {"dir": f"/x/{name}", "design": design, "tag": "base", "net": net, "net_type": net_type, "activity_scale": scale,
             "total_current_a": total, "power_source": {"file": "power_report.txt", "digits": 9}, "geometry_key": geometry_key, "units": units, "checks": {"A1a": "pass", "A2": "pass"}}
 
 
 TEN = [float(i) for i in range(1, 11)]
+
+
+def ranked_run(order, kind="wire", name="run", supply="design", total=1.0, ir=None, sources=None):
+    """A run whose units hold the given ids, best first."""
+    run = make_run([], name=name, total=total)
+    run["units"] = {i: {"kind": kind, "j": float(len(order) - pos), "layer": "metal1", "x": float(pos), "y": 0.0, "rank": pos + 1}
+                    for pos, i in enumerate(order)}
+    run.update({"supply": supply, "ir_summary": ir, "sources": sources})
+    return run
+
+
+def ids(*numbers, prefix="w"):
+    return [f"{prefix}{n}" for n in numbers]
 
 
 class TestPair(unittest.TestCase):
@@ -175,7 +190,7 @@ class TestFiles(unittest.TestCase):
     def _dir(self, name, wire_x=0.0, scale=1.0, total=2.0, net="VDD"):
         d = os.path.join(self.tmp.name, name)
         os.makedirs(d)
-        units = [{"id": f"w{i}", "kind": "wire", "layer": "metal1", "x": 1.0, "y": 2.0, "j_ma_cm2": float(i + 1)} for i in range(4)]
+        units = [{"id": f"w{i}", "kind": "wire", "layer": "metal1", "x": 1.0, "y": 2.0, "j_ma_cm2": float(i + 1), "rank": 4 - i} for i in range(4)]
         ranking = {"design": {"total_current_a": total, "n_unmatched_rows": 0, "power_source": {"file": "power_report.txt", "digits": 9}}, "units": units,
                    "checks": [{"id": "A1a", "passed": True}, {"id": "A5", "passed": None, "status": "info"}],
                    "assumptions": {"top_layer": "metal4"}, "grid_rows": {"metal4": {"total": 2, "nonzero": 2}}}
@@ -189,7 +204,8 @@ class TestFiles(unittest.TestCase):
     def test_load_run_reads_the_three_files(self):
         run = em_compare.load_run(self._dir("a", scale=0.5))
         self.assertEqual((run["design"], run["net"], run["activity_scale"], run["total_current_a"]), ("t/d", "VDD", 0.5, 2.0))
-        self.assertEqual(run["units"]["w3"], {"kind": "wire", "j": 4.0, "layer": "metal1", "x": 1.0, "y": 2.0})
+        self.assertEqual(run["units"]["w3"], {"kind": "wire", "j": 4.0, "layer": "metal1", "x": 1.0, "y": 2.0, "rank": 1})
+        self.assertEqual((run["supply"], run["ir_summary"], run["sources"]), ("design", None, None))
         self.assertEqual(run["checks"], {"A1a": "pass", "A5": "info"})
 
     def test_geometry_key_follows_the_geometry_only(self):
@@ -249,6 +265,245 @@ class TestFiles(unittest.TestCase):
         msg = str(cm.exception)
         self.assertIn(os.path.join(d, "meta.json"), msg)
         self.assertNotIn("\n", msg)
+
+
+class TestRankMoves(unittest.TestCase):
+    REF = ranked_run(ids(*range(1, 13)))
+
+    def test_missing_unit_has_no_rank_and_the_kept_count_leaves_it_out(self):
+        other = ranked_run(ids(2, 1, 3, 4, 6, 7, 8, 9, 10, 11, 12))
+        moves = em_compare.rank_moves(self.REF, other, "wire")
+        self.assertEqual([m["id"] for m in moves], ids(*range(1, 11)))
+        self.assertEqual([(m["id"], m["ref_rank"], m["other_rank"]) for m in moves][:6],
+                         [("w1", 1, 2), ("w2", 2, 1), ("w3", 3, 3), ("w4", 4, 4), ("w5", 5, None), ("w6", 6, 5)])
+        self.assertIsNone(moves[4]["j_other"])
+        self.assertEqual(moves[0]["j_ref"], 12.0)
+        self.assertEqual(moves[0]["j_other"], 10.0)
+        self.assertEqual(em_compare.kept_in_top(moves, 10), 9)
+
+    def test_a_unit_pushed_below_the_top_ten_is_not_kept(self):
+        other = ranked_run(ids(2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 1))
+        moves = em_compare.rank_moves(self.REF, other, "wire")
+        self.assertEqual(moves[0]["other_rank"], 11)
+        self.assertEqual(em_compare.kept_in_top(moves, 10), 8)
+
+    def test_other_run_top_units_missing_from_the_reference_are_counted(self):
+        other = ranked_run(["m0"] + ids(*range(1, 11)))
+        self.assertEqual(em_compare.n_other_top_absent_in_ref(self.REF, other, "wire"), 1)
+        self.assertEqual(em_compare.n_other_top_absent_in_ref(self.REF, self.REF, "wire"), 0)
+
+    def test_swapping_reference_and_other_changes_the_answer(self):
+        other = ranked_run(ids(3, 2, 1))
+        forward = em_compare.rank_moves(self.REF, other, "wire")
+        backward = em_compare.rank_moves(other, self.REF, "wire")
+        self.assertEqual((len(forward), em_compare.kept_in_top(forward, 10)), (10, 3))
+        self.assertEqual((len(backward), em_compare.kept_in_top(backward, 10)), (3, 3))
+        self.assertEqual(forward[0]["other_rank"], 3)
+        self.assertEqual(backward[0]["other_rank"], 3)
+        self.assertIsNone(forward[9]["other_rank"])
+
+    def test_fewer_units_than_n_gives_fewer_moves(self):
+        self.assertEqual(len(em_compare.rank_moves(ranked_run(ids(1, 2, 3)), ranked_run(ids(3, 2, 1)), "wire")), 3)
+
+    def test_a_class_missing_in_the_other_run_ranks_nothing(self):
+        moves = em_compare.rank_moves(self.REF, ranked_run(["v0"], kind="via"), "wire")
+        self.assertTrue(all(m["other_rank"] is None for m in moves))
+
+
+class TestSupplyAnswer(unittest.TestCase):
+    IR_REF = {"worst_drop_v": 0.0112, "drop_pct": 1.02, "max_current_a": 1.9e-3}
+    IR_NEW = {"worst_drop_v": 0.208, "drop_pct": 18.94, "max_current_a": 2.0e-3}
+
+    def _answer(self, other_order, ref_order=None, **kw):
+        ref = ranked_run(ref_order or ids(*range(1, 13)), ir=self.IR_REF, sources={"total": 240, "by_layer": {"metal7": 240}, "points_um": []})
+        other = ranked_run(other_order, supply="nopin", name="x_nopin", ir=self.IR_NEW,
+                           sources={"total": 18, "by_layer": {"metal7": 18}, "points_um": []}, **kw)
+        pair = {"wire": em_compare.compare_pair(ref, other, "wire")}
+        return em_compare.supply_answer(ref, other, pair), ref, other
+
+    def test_block_carries_title_current_ratio_drop_and_source_counts(self):
+        answer, _, _ = self._answer(ids(*range(1, 13)))
+        text = " ".join(answer["sentences"])
+        self.assertEqual(answer["title"], "Does the list of worst wires and vias survive a different supply layout?")
+        self.assertIn("Total supply current is 1.000x the reference", text)
+        self.assertIn("Worst IR drop: 1.02% in the reference and 18.94% in this run", text)
+        self.assertIn("Supply points: 240 in the reference and 18 in this run", text)
+        self.assertIn("10 of the 10 worst wires stay in the top 10 (most stay)", text)
+        self.assertIn("what-if", text)
+        for word in ("realistic", "lifetime", "signoff"):
+            self.assertNotIn(word, text)
+
+    def test_wording_follows_the_thresholds(self):
+        most_stay = self._answer(ids(2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 1, 10))[0]["classes"]["wire"]
+        self.assertEqual((most_stay["kept"], most_stay["reading"]), (8, "most stay"))
+        leave = self._answer(ids(11, 12, 1, 2, 3))[0]["classes"]["wire"]
+        self.assertEqual((leave["kept"], leave["reading"]), (3, "most leave"))
+        mid = self._answer(ids(1, 2, 3, 4, 5))[0]["classes"]["wire"]
+        self.assertEqual((mid["kept"], mid["reading"]), (5, "about half stay"))
+
+    def test_moved_units_are_named_by_rank_and_missing_ones_say_not_ranked(self):
+        answer, _, _ = self._answer(ids(2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 1))
+        text = " ".join(answer["sentences"])
+        self.assertIn("8 of the 10 worst wires stay in the top 10 (most stay); the rest move to ranks 11, not ranked.", text)
+
+    def test_counts_only_in_one_run_and_the_other_runs_unranked_worst_unit(self):
+        answer, _, _ = self._answer(["m0", "m1"] + ids(*range(1, 11)))
+        text = " ".join(answer["sentences"])
+        self.assertIn("2 wires are ranked only in the reference and 2 only in this run", text)
+        self.assertIn("The worst wire here (m0) carries no current in the reference run (as designed).", text)
+        self.assertIn("Ranked only in this run: m0, m1.", text)
+        self.assertIn("Ranked only in the reference: w11, w12.", text)
+        self.assertEqual(answer["classes"]["wire"]["n_other_top_absent_in_ref"], 2)
+
+    def test_the_reference_label_is_its_own_scenario_when_it_is_not_the_design_run(self):
+        ref = ranked_run(ids(1, 2, 3), supply="nopin", name="r_nopin")
+        other = ranked_run(["m0"] + ids(1, 2, 3), supply="quad", name="o_quad")
+        text = " ".join(em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})["sentences"])
+        self.assertIn("carries no current in the reference run (a layout with the design's own pin removed).", text)
+        self.assertNotIn("as designed", text)
+
+    def test_unit_ids_ranked_in_one_run_only_are_listed_and_capped_at_30(self):
+        ref = ranked_run(ids(1, 2) + ids(*range(100, 105)))
+        other = ranked_run(ids(1, 2) + [f"m{i:02d}" for i in range(35)], supply="nopin", name="o_nopin")
+        answer = em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})
+        text = " ".join(answer["sentences"])
+        self.assertIn("Ranked only in the reference: w100, w101, w102, w103, w104.", text)
+        self.assertIn("Ranked only in this run: " + ", ".join(f"m{i:02d}" for i in range(30)) + " and 5 more.", text)
+        self.assertNotIn("m30", text)
+        with mock.patch.object(em_compare, "load_run", side_effect=[ref, other]):
+            html_text = em_compare.build_html(em_compare.build_compare(["r", "o"]))
+        self.assertIn("Ranked only in the reference: w100", html_text)
+
+    def test_activity_pair_sentences_also_list_the_ids(self):
+        ref, other = ranked_run(ids(1, 2, 3)), ranked_run(ids(1, 2, 9), name="o")
+        sentences = em_compare.pair_sentences(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})
+        self.assertTrue(any("Ranked only in the reference: w3. Ranked only in this run: w9." in t for t in sentences))
+
+    def test_a_failed_a2_in_either_run_is_named_with_that_run(self):
+        for failing in ("ref", "other", "both", "none"):
+            ref, other = ranked_run(ids(1, 2, 3), name="r_base"), ranked_run(ids(1, 2, 3), supply="nopin", name="o_nopin")
+            if failing in ("ref", "both"):
+                ref["checks"]["A2"] = "FAIL"
+            if failing in ("other", "both"):
+                other["checks"]["A2"] = "FAIL"
+            text = " ".join(em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})["sentences"])
+            note = "(it sums via currents without sign; see that run's report)."
+            self.assertEqual(text.count(note), {"ref": 1, "other": 1, "both": 2, "none": 0}[failing])
+            self.assertEqual("A2 (the check that via currents add up to the supply current) fails for run r_base " + note in text, failing in ("ref", "both"))
+            self.assertEqual("fails for run o_nopin " + note in text, failing in ("other", "both"))
+
+    def test_no_such_sentence_when_the_worst_unit_is_ranked_as_designed(self):
+        answer, _, _ = self._answer(ids(*range(1, 13)))
+        self.assertNotIn("carries no current in the as-designed run", " ".join(answer["sentences"]))
+
+    def test_build_compare_adds_the_block_only_when_the_supply_differs(self):
+        ref = ranked_run(ids(1, 2, 3))
+        same = ranked_run(ids(1, 2, 3), name="same")
+        other = ranked_run(ids(1, 2, 3), name="other_nopin", supply="nopin")
+        with mock.patch.object(em_compare, "load_run", side_effect=[ref, same, other]):
+            report = em_compare.build_compare(["r", "s", "o"])
+        self.assertNotIn("supply_answer", report["pairs"][0])
+        self.assertIn("supply_answer", report["pairs"][1])
+        json.dumps(report, allow_nan=False)
+        text = em_compare.build_html(report)
+        self.assertIn("Does the list of worst wires and vias survive a different supply layout?", text)
+        self.assertIn("<th>Rank in this run</th>", text)
+
+    def test_html_table_says_why_a_unit_has_no_rank(self):
+        ref = ranked_run(ids(1, 2, 3))
+        other = ranked_run(ids(1, 3), name="o_nopin", supply="nopin")
+        with mock.patch.object(em_compare, "load_run", side_effect=[ref, other]):
+            report = em_compare.build_compare(["r", "o"])
+        self.assertIn("not ranked (no current above the zero threshold)", em_compare.build_html(report))
+
+    def test_summary_rows_carry_supply_drop_and_source_count(self):
+        ref = ranked_run(ids(1, 2), ir=self.IR_REF, sources={"total": 240, "by_layer": {"metal7": 240}, "points_um": []})
+        new = ranked_run(ids(1, 2), supply="quad", ir=self.IR_NEW)
+        rows = em_compare.summary_rows([ref, new])
+        self.assertEqual((rows[0]["supply"], rows[0]["drop_pct"], rows[0]["worst_drop_v"], rows[0]["sources_total"]), ("design", 1.02, 0.0112, 240))
+        self.assertEqual((rows[1]["supply"], rows[1]["drop_pct"], rows[1]["sources_total"]), ("quad", 18.94, None))
+        self.assertEqual(em_compare.summary_rows([make_run(TEN)])[0]["drop_pct"], None)
+
+
+def tied_run(js, name="run", supply="design"):
+    """A via-only run: unit v<i> has J js[i]; rank follows J, ties by position."""
+    run = make_run([], kind="via", name=name)
+    order = sorted(range(len(js)), key=lambda i: -js[i])
+    run["units"] = {f"v{i}": {"kind": "via", "j": js[i], "layer": "metal1-metal2", "x": float(i), "y": 0.0, "rank": order.index(i) + 1}
+                    for i in range(len(js))}
+    run.update({"supply": supply, "ir_summary": None, "sources": None})
+    return run
+
+
+class TestTieAwareReading(unittest.TestCase):
+    REF_J = [10.0] * 3 + [9.0] * 3 + [8.0] * 3 + [7.0] * 3 + [6.0] * 3
+
+    def _answer(self, other_order, ref=None):
+        ref = ref or tied_run(self.REF_J)
+        other = ranked_run(other_order, kind="via", supply="nopin", name="o_nopin")
+        info = em_compare.supply_answer(ref, other, {"via": em_compare.compare_pair(ref, other, "via")})
+        return info, " ".join(info["sentences"])
+
+    def _moved_order(self):
+        order = ["v0", "v1"] + [f"x{i}" for i in range(8)] + [f"v{i}" for i in range(2, 8)] + [f"x{i}" for i in range(8, 16)] + ["v8", "v9"]
+        return order + [f"v{i}" for i in range(10, 15)]
+
+    def test_a_cut_inside_a_tie_and_units_close_to_the_top_are_stated_in_numbers(self):
+        info, text = self._answer(self._moved_order())
+        self.assertIn("The reference's top-10 cut falls inside a group of 3 vias tied at 7 MA/cm², so which of them count as top 10 is arbitrary.", text)
+        self.assertIn("6 of the 10 moved to ranks 11-20 (close to the top); 2 moved beyond rank 20 or are not ranked.", text)
+        self.assertIn("The 10 worst vias have 4 distinct J values (a stack of vias shares one J); their median rank in this run is 13.5.", text)
+        self.assertIn("(most leave)", text)
+        v = info["classes"]["via"]
+        self.assertEqual((v["cut_in_tie"], v["tie_size"], v["n_near"], v["n_far"], v["distinct_j_top"], v["median_rank"]), (True, 3, 6, 2, 4, 13.5))
+        self.assertIn("the words ignore ties and how far a unit moved", text)
+
+    def test_no_tie_clause_without_a_tie_at_the_cut_and_no_near_clause_when_few_are_near(self):
+        ref = tied_run([float(30 - i) for i in range(30)])
+        info, text = self._answer([f"v{i}" for i in range(30)], ref)
+        self.assertNotIn("cut falls inside", text)
+        self.assertNotIn("close to the top", text)
+        self.assertIn("The 10 worst vias have 10 distinct J values", text)
+        self.assertFalse(info["classes"]["via"]["cut_in_tie"])
+
+    def test_the_distinct_j_sentence_is_for_vias_only(self):
+        ref, other = ranked_run(ids(*range(1, 13))), ranked_run(ids(*range(1, 13)), supply="nopin", name="o")
+        text = " ".join(em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})["sentences"])
+        self.assertNotIn("distinct J values", text)
+
+    def test_units_not_ranked_in_the_other_run_count_as_far_and_stay_out_of_the_median(self):
+        ref = tied_run([float(30 - i) for i in range(30)])
+        info, text = self._answer(["v0", "v1"])
+        v = info["classes"]["via"]
+        self.assertEqual((v["n_near"], v["n_far"], v["median_rank"]), (0, 8, 1.5))
+
+    def test_cut_info_handles_a_class_with_fewer_units_than_the_cut(self):
+        ref = tied_run([3.0, 2.0])
+        moves = em_compare.rank_moves(ref, ref, "via")
+        info = em_compare.cut_info(ref, moves, "via")
+        self.assertFalse(info["cut_in_tie"])
+        self.assertEqual(info["distinct_j_top"], 2)
+
+
+class TestSupplyFiles(unittest.TestCase):
+    def test_load_run_reads_supply_ir_summary_sources_and_ranks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, obj in (("ranking.json", {"design": {"total_current_a": 1.0, "n_unmatched_rows": 0, "power_source": {}},
+                                                "units": [{"id": "w0", "kind": "wire", "layer": "metal1", "x": 0, "y": 0, "j_ma_cm2": 1.0, "rank": 1}],
+                                                "checks": [], "assumptions": {"top_layer": "metal7"}, "grid_rows": {}}),
+                              ("meta.json", {"design": "t/d", "tag": "base", "net": "VDD", "supply": "quad", "dbu": 2000}),
+                              ("geometry.json", {"wires": [], "vias": []})):
+                with open(os.path.join(tmp, name), "w") as f:
+                    json.dump(obj, f)
+            with open(os.path.join(tmp, "ir_report.txt"), "w") as f:
+                f.write("Worstcase IR drop: 5.40e-02 V\nPercentage drop  : 4.91 %\nMaximum current    : 1.93e-03 A\n")
+            with open(os.path.join(tmp, "sources.txt"), "w") as f:
+                f.write("V0 Node_metal7_121000_96000 0 DC 1.100000\n")
+            run = em_compare.load_run(tmp)
+        self.assertEqual(run["supply"], "quad")
+        self.assertEqual(run["ir_summary"]["drop_pct"], 4.91)
+        self.assertEqual((run["sources"]["total"], run["sources"]["points_um"]), (1, [["metal7", 60.5, 48.0]]))
+        self.assertEqual(run["units"]["w0"]["rank"], 1)
 
 
 if __name__ == "__main__":

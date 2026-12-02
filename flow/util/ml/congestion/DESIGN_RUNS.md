@@ -5,7 +5,7 @@ Every significant change, decision, and planned next step is recorded here so th
 be resumed from a cold start without losing context. Update it after every working session.
 
 **Resuming? Read the Changelog entry "2026-11-30 — Current state", then the newer
-"2026-12-02 (result)" entry (electromigration ranking; it corrects a supply-model
+"2026-12-02 (result)" entries (electromigration ranking; the newest is the supply-layout sensitivity, the one below it corrects a supply-model
 statement in the earlier "2026-12-01 (result)" entry), which is added work, not a
 change to the thermal results.** The older "Start here" entry, the project overview
 and the "Planned Next Steps" section are out of date.
@@ -94,6 +94,92 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-12-02 (result) — Electromigration ranking, supply-layout sensitivity: the worst units depend strongly on where current enters
+
+Built through plan, build, independent review, one correction round (checked
+by tests and by me, not by a further independent reviewer). Code: new option
+`--supply {design,nopin,quad}` in `extract_em_segments.py`; `em_core.py`,
+`em_ranking.py`, `em_compare.py` extended; tests `test_em_ranking.py` (150),
+`test_em_compare.py` (52), `test_thermal_inputs.py` (8), `test_thermal_arch.py`
+(13). Still a ranking only; the layouts are what-ifs, none is claimed
+realistic, and the study does not say which layout is right.
+
+**Probes.** `analyze_power_grid` and `write_pg_spice` accept `-vsrc <file>`:
+one line per source, `x,y,size,voltage` (um, comma separated); a size of 1 um
+gives one node, snapped to the nearest top-layer node. `-vsrc` REPLACES the pin
+and bump sources (ibex with pin kept: 4 sources, not 240+4). Pin removed with
+no `-vsrc` (`nopin`): PDNSim prints the bump-pattern line (140 um pitch, 70 um
+size). Control (ibex, pin removed, `-source_type FULL`): same 240 sources;
+em.rpt differs in 3913 of 76903 rows by at most 1e-9 A because removing the
+pin also removes its 8 dangling 1 mOhm pin resistors (reviewer's finding; they
+carry no current), so it cannot change a ranking except at exact ties.
+
+**Scenarios (VDD, nangate45).** `design` as designed; `nopin` the net's own pin
+removed in memory (the database file is never written; checked by checksum),
+so PDNSim falls back to bumps; `quad` pin removed and one explicit source near
+each die-quadrant centre on the top layer (ibex 11 um, swerv 7-8 um from the
+centre, gcd has one strap so four points collapse to two). Supply-point counts
+from the exported circuit: design gcd 12, ibex 240, swerv 944; nopin ibex 18,
+swerv 59; quad 4 (gcd 2). Every what-if run: total power identical to the
+as-designed run, geometry.json byte-identical, via current matched 100% with
+0 duplicates. A fresh as-designed run reproduces em.rpt, geometry.json and
+power_report.txt byte for byte, worst J unchanged.
+
+**Results** (reference = as designed; current ratio 1.000 everywhere).
+
+| Run | Supply points | Worst IR drop | Spearman wires / vias | Top 10 kept wires / vias | Worst wire / via |
+|---|---|---|---|---|---|
+| gcd quad | 2 | 0.71% | 1.000 / 1.000 | 9 / 10 | unchanged / unchanged |
+| ibex nopin | 18 | 18.94% | 0.746 / 0.770 | 4 / 1 | changed / changed |
+| ibex quad | 4 | 4.91% | 0.976 / 0.809 | 7 / 2 | changed / changed |
+| swerv nopin | 59 | 8.88% | 0.668 / 0.608 | 1 / 0 | changed / changed |
+| swerv quad | 4 | 16.34% | 0.767 / 0.688 | 0 / 0 | changed / changed |
+
+Worst values under the what-ifs rise a lot: ibex nopin worst wire 5.19 and via
+9.78 MA/cm^2 (as designed 1.81 and 2.82); swerv quad 5.54 and 17.86 (as
+designed 1.59 and 3.48). Reading: on ibex and swerv the order of the whole
+list changes noticeably and the top of the list is not stable under these
+layouts; on gcd it is, but gcd has only 12 possible supply points. Via ties
+come in groups of three (one stack), which exaggerates "kept in top 10": on
+ibex quad 6 of the 10 worst vias moved only to ranks 11-20, 2 moved to about
+790. The comparison pages state this with a tie-aware clause. Units ranked in
+only one run: ibex 8 wires (the metal7 straps, which carry no current as
+designed), swerv 16, gcd 1; no vias.
+
+**The conservation check (A2) fails on all four ibex and swerv what-if runs**
+(1.02 to 1.18; passes on gcd quad), and I did not adjust it. An independent
+solve of PDNSim's exported circuit (reviewer's one-off check, scipy) found the
+signed net current through every layer pair equal to the supply current
+(1.00000) and reproduced em.rpt's via currents within 0.4-1%. So the J values
+are right and A2 is the wrong measure when current reverses: with a few
+clustered sources, some stacks carry current upward (ibex nopin 29 stacks, 3.1%
+of the total; swerv quad 74, 8.9%) and back down elsewhere, and A2 adds
+absolute currents, counting that flow twice. My first generated text said the
+currents "should not be trusted" and "current passes downward"; both were false
+for these runs and are replaced by the explanation above. The tool does not
+compute the signed check (em.rpt has no sign; it needs node voltages or a solve
+of the exported circuit): a good next addition.
+
+**What the review also found and what was fixed.** gcd quad said a pin was
+removed (gcd has none) and `nopin` on a pin-less design silently ran (now
+refused, with only the files the run wrote removed); the dependence sentence
+used power-net wording for ground; ids of one-run-only units were not listed;
+`supply_commands` listed non-supply lines; the "as designed" label ignored the
+reference's own scenario. Source counts for the as-designed runs now exist
+(base folders re-extracted in place, byte-identical). The VSS and activity runs
+have no source file (reported as "not recorded"). Existing activity and ground
+results are unchanged.
+
+**Limits.** What-if layouts only, no real pad data; one technology; pin-link
+caveat figures (111%, 99.9%) apply to as-designed gcd/ibex VDD only; no Blech,
+no current limits, no grid-to-pin links; the 4-quadrant and pin-removal layouts
+are two of many possible. Not tested: `main()` entry points, real Docker path
+beyond manual runs, VSS with `--supply`, report HTML beyond key phrases.
+
+**Next.** Signed conservation check (from PDNSim's voltage output); a bump
+pitch scan with `set_pdnsim_source_settings` (exists in this build); grid-to-pin
+links; current limits; Blech.
 
 ### 2026-12-02 — Electromigration ranking, supply-layout sensitivity: plan and acceptance checks (written before building)
 
