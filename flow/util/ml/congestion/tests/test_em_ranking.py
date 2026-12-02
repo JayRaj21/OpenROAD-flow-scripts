@@ -16,7 +16,13 @@ sys.path.insert(0, os.path.join(_HERE, "..", "reliability"))
 
 import em_core  # noqa: E402
 import em_ranking  # noqa: E402
+import em_solve  # noqa: E402
 import extract_em_segments  # noqa: E402
+
+try:
+    import scipy
+except ImportError:
+    scipy = None
 
 GCD_DIR = os.path.join(_HERE, "..", "experiments", "em", "nangate45_gcd_base")
 FLOW_DIR = os.path.abspath(os.path.join(_HERE, "..", "..", "..", ".."))
@@ -172,8 +178,21 @@ class TestTotalPower(unittest.TestCase):
         result = em_ranking.rank(exact, np.zeros((64, 64)))
         self.assertEqual(result["design"]["power_source"]["file"], "power_report.txt")
         self.assertEqual(result["design"]["power_source"]["digits"], 9)
-        a2 = {c["id"]: c for c in result["checks"]}["A2"]["detail"]
-        self.assertIn("A2 uses the total power from power_report.txt (9 digits after the decimal point)", a2)
+        a2 = {c["id"]: c for c in result["checks"]}["A2"]
+        self.assertEqual((a2["passed"], em_ranking._status(a2)), (None, "not computed"))
+        total = exact["total_current_a"]
+        self._write("em.rpt", "Node0 Layer,Node0 X location,Node0 Y location,Node1 Layer,Node1 X location,Node1 Y location,Current\n"
+                    f"metal1,1.0,5.0,metal1,2.0,5.0,1e-6\nmetal1,5.0,5.0,metal2,5.0,5.0,{total:.9e}\n")
+        self._write("via_flow.csv", "layer0,x0,y0,layer1,x1,y1,down_a,r_ohm\n"
+                    f"metal1,5.0000,5.0000,metal2,5.0000,5.0000,{total:.9e},1.0\n")
+        self._write("solve.json", json.dumps({"load_polarity": "draw", "source_layers": ["metal2"], "load_layers": ["metal1"],
+                                              "load_sum_a": total}))
+        solved = em_core.load_design(self.tmp.name, ".")
+        self.assertEqual((solved["solve_agreement"]["n_unmatched"], solved["solve_agreement"]["n_multi"]), (0, 0))
+        self.assertEqual(solved["solve_meta"]["load_polarity"], "draw")
+        a2 = {c["id"]: c for c in em_ranking.rank(solved, np.zeros((64, 64)))["checks"]}["A2"]
+        self.assertTrue(a2["passed"])
+        self.assertIn("A2 uses the total power from power_report.txt (9 digits after the decimal point)", a2["detail"])
 
     def test_a_corrupt_meta_is_a_one_line_message_naming_the_file(self):
         self._write("meta.json", "{broken")
@@ -378,9 +397,24 @@ class TestRank(unittest.TestCase):
         self.assertNotIn("not confirmed", text)
 
 
+def _pair(pair="a-b", ratio=1.0, unknown=0.0, n_reverse=0, reverse_share=0.0, abs_ratio=None, applicable=True):
+    return {"pair": pair, "net_a": ratio, "ratio": ratio, "lo": ratio - unknown, "hi": ratio + unknown,
+            "n_undetermined": 1 if unknown else 0, "undetermined_a": unknown, "n_reverse": n_reverse, "reverse_a": reverse_share,
+            "reverse_share": reverse_share, "abs_ratio": ratio + 2 * reverse_share if abs_ratio is None else abs_ratio,
+            "applicable": applicable}
+
+
+def _solve(load_sum_a=1e-3, polarity="draw", sources=("metal7",), loads=("metal1",)):
+    return {"load_sum_a": load_sum_a, "load_polarity": polarity, "source_layers": list(sources), "load_layers": list(loads)}
+
+
 def _result(grid_rows=None, die=(0, 0, 36.7, 36.7), bump=None, pin_a=1e-6, wire_a=1e-5, name="nangate45/gcd", net="VDD",
             net_type="power", scale=1.0, command=None, supply_pins=None, supply="design", pins_removed=None, sources=None,
-            ir_summary=None, vsrc_points=None):
+            ir_summary=None, vsrc_points=None, signed="pass", solve="match", worst=0.002):
+    if signed == "pass":
+        signed = [_pair()]
+    if solve == "match":
+        solve = None if signed is None else _solve()
     unit = {"id": "w0", "kind": "wire", "layer": "metal1", "rank": 1, "x": 1.0, "y": 2.0, "j_ma_cm2": 0.1, "current_a": 1e-5,
             "share": 0.05}
     scen = {"dt_c": 5, "ea_ev": 0.7, "n": 1, "classes": {"wire": {"changed": False}}}
@@ -390,10 +424,12 @@ def _result(grid_rows=None, die=(0, 0, 36.7, 36.7), bump=None, pin_a=1e-6, wire_
         "max_wire_pin_layer_a": wire_a,
         "checks": [], "design": {"die_um": list(die), "n_nonzero_rows": 100, "n_unmatched_rows": 0, "name": name, "net": net,
                    "net_type": net_type, "activity_scale": scale, "activity_command": command, "supply": supply,
-                   "pins_removed": pins_removed, "vsrc_points_um": vsrc_points,
+                   "pins_removed": pins_removed, "vsrc_points_um": vsrc_points, "total_current_a": 1e-3,
                    "power_source": {"file": "power_report.txt", "digits": 9}},
         "via_match": {"matched_current_share": 1.0, "duplicate_rows": 0}, "conservation": [{"pair": "a-b", "ratio": 1.0}],
         "pin_current_share": 0.5,
+        "_signed": signed, "_agreement": None if signed is None else {"worst_rel": worst, "n_unmatched": 0, "floor_a": 1e-7},
+        "_solve_meta": solve,
         "assumptions": {"bump": bump, "sources": sources, "ir_summary": ir_summary, "label_flat": False, "top_layer": "metal4", "zero_current_a": 3e-12, "hotspot_grid": 8,
                         "pattern_cells": [64, 64],
                         "supply_pins": supply_pins or {"pins": [], "n_top_wires": 11, "n_top_wires_overlapped": 0}},
@@ -476,8 +512,15 @@ class TestWording(unittest.TestCase):
 
     def test_gcd_vdd_check_text_keeps_supply_wording(self):
         checks = {c["id"]: c for c in em_ranking.build_checks(_result())}
-        self.assertEqual(checks["A2"]["title"], "Via currents add up to the supply current")
-        self.assertIn("(sum of via current / supply current; need 1 +/- 0.01). Load current passes downward through each via level", checks["A2"]["detail"])
+        self.assertEqual(checks["A2"]["title"], "Signed via current through each layer pair equals the supply current")
+        self.assertEqual(checks["A2"]["detail"], (
+            "a-b: signed sum 1.0000 (between 1.0000 and 1.0000); 0 vias carry current against the downward direction, 0.00% of the "
+            "supply current; 0 vias of unknown direction carrying 0 A. Each signed sum is divided by the supply current and must "
+            "lie within 1 +/- 0.01. Largest difference between em.rpt's via currents and the solve, over vias above 1e-07 A: 0.20% "
+            "(limit 5%); 0 via rows were not found in the solve. No via carries current against the downward direction. This "
+            "compares per layer pair totals and uses directions from PDNSim's own circuit, so it is not independent of PDNSim and "
+            "does not check the supply model, pin links or wires. A2 uses the total power from power_report.txt (9 digits after the decimal point)."))
+        self.assertEqual(checks["A2u"]["detail"], "a-b: 1.0000 (sum of via current without sign / supply current).")
         self.assertNotIn("not checked for", checks["A5"]["detail"] + checks["A1b"]["detail"])
 
     def _ground(self, **kw):
@@ -496,18 +539,18 @@ class TestWording(unittest.TestCase):
 
     def test_ground_checks_use_ground_words_and_scope_the_reviewer_notes(self):
         checks = {c["id"]: c for c in em_ranking.build_checks(self._ground())}
-        self.assertEqual(checks["A2"]["title"], "Via currents add up to the ground return current")
+        self.assertEqual(checks["A2"]["title"], "Signed via current through each layer pair equals the ground return current")
         self.assertIn("(VDD's total current, power / 1.1 V)", checks["A2"]["detail"])
-        self.assertIn("Return current passes upward through each via level", checks["A2"]["detail"])
+        self.assertIn("No via carries current against the upward direction.", checks["A2"]["detail"])
         self.assertNotIn("supply current", checks["A2"]["detail"])
-        for key in ("A1b", "A5"):
-            self.assertIn("not checked for nangate45/gcd VSS", checks[key]["detail"])
+        self.assertIn("not checked for nangate45/gcd VSS", checks["A1b"]["detail"])
+        self.assertIn("covered VDD of nangate45 gcd and ibex only; for this run", checks["A5"]["detail"])
         self.assertEqual(checks["A5"]["status"], "info")
         self.assertIn("111% on gcd, 99.9% on ibex", checks["A1b"]["detail"])
 
     def test_other_design_vdd_also_gets_the_scope_sentence(self):
         r = _result(name="nangate45/swerv")
-        self.assertIn("not checked for nangate45/swerv VDD", {c["id"]: c for c in em_ranking.build_checks(r)}["A5"]["detail"])
+        self.assertIn("covered VDD of nangate45 gcd and ibex only; for this run", {c["id"]: c for c in em_ranking.build_checks(r)}["A5"]["detail"])
         self.assertTrue(any("not checked for nangate45/swerv VDD" in s for s in em_ranking.build_answers(r)))
 
     def test_ground_supply_sentence_says_ground_and_leaves(self):
@@ -805,7 +848,7 @@ class TestSupplyLayouts(unittest.TestCase):
         for supply in ("nopin", "quad"):
             r = _result(name="nangate45/ibex", supply=supply)
             self.assertIn(f"not checked for nangate45/ibex VDD with the {supply} what-if supply", em_ranking.pin_link_caveat(r))
-            self.assertIn(f"with the {supply} what-if supply", em_ranking.balance_note(r))
+            self.assertIn("gcd and ibex only, at default activity with the design's own supply.", em_ranking.balance_note(r))
 
     def test_old_ranking_without_supply_counts_as_the_design_supply(self):
         r = _result()
@@ -895,7 +938,8 @@ class TestChecks(unittest.TestCase):
         self.assertIsNone(c["passed"])
         self.assertIn("current balance cannot be checked from em.rpt alone", c["detail"])
         self.assertIn("write_pg_spice", c["detail"])
-        self.assertIn("this tool does not repeat it", c["detail"])
+        self.assertIn("the tool itself repeats only the comparison of via currents, in check A2", c["detail"])
+        self.assertNotIn("does not repeat it", c["detail"])
         for word in ("inconsistent", "FAIL", "failed", "not confirmed"):
             self.assertNotIn(word, c["title"] + c["detail"])
         self.assertEqual(em_ranking._status(c), "info")
@@ -911,61 +955,362 @@ class TestChecks(unittest.TestCase):
     def test_a2_says_what_it_does_not_show(self):
         r = _result()
         c = {c["id"]: c for c in em_ranking.build_checks(r)}["A2"]
-        self.assertIn("does not test the supply model", c["detail"])
+        self.assertIn("does not check the supply model, pin links or wires", c["detail"])
 
 
-class TestA2WhatIf(unittest.TestCase):
-    def _run(self, supply, ratio, name="nangate45/ibex", **kw):
-        r = _result(name=name, supply=supply, pins_removed=1 if supply != "design" else None, **kw)
-        r["conservation"] = [{"pair": "metal1-metal4", "ratio": ratio}]
+class TestA2Guards(unittest.TestCase):
+    def _checks(self, **kw):
+        r = _result(**kw)
+        r["checks"] = em_ranking.build_checks(r)
+        return r, {c["id"]: c for c in r["checks"]}
+
+    def _not_computed(self, **kw):
+        r, checks = self._checks(**kw)
+        a2 = checks["A2"]
+        self.assertEqual((a2["passed"], em_ranking._status(a2)), (None, "not computed"))
+        self.assertNotIn("pairs", a2)
+        self.assertNotIn("excess", checks["A2u"]["detail"])
+        self.assertIn("was not computed: " + a2["detail"], " ".join(em_ranking.build_answers(r)))
+        self.assertNotIn("A2 reports", checks["A5"]["detail"])
+        return a2["detail"]
+
+    def test_a_solve_whose_loads_do_not_match_the_run_is_not_judged(self):
+        self.assertEqual(self._not_computed(solve=_solve(load_sum_a=2e-3)), (
+            "the circuit solve does not belong to this run (its loads add to 0.002 A, this run's supply current is 0.001 A); "
+            "re-extract."))
+        self._not_computed(solve=_solve(load_sum_a=0.98e-3))
+        for load in (1.009e-3, 0.991e-3):
+            self.assertTrue(self._checks(solve=_solve(load_sum_a=load))[1]["A2"]["passed"])
+
+    def test_via_disagreement_over_the_limit_fails_and_says_both_numbers(self):
+        self.assertEqual(em_ranking.VIA_AGREEMENT_LIMIT, 0.05)
+        a2 = self._checks(worst=0.5389)[1]["A2"]
+        self.assertIs(a2["passed"], False)
+        self.assertIn("1e-07 A: 53.89% (limit 5%), above the limit, so this check fails;", a2["detail"])
+        self.assertIs(self._checks(worst=0.0501)[1]["A2"]["passed"], False)
+        ok = self._checks(worst=0.05)[1]["A2"]
+        self.assertTrue(ok["passed"])
+        self.assertIn("1e-07 A: 5.00% (limit 5%);", ok["detail"])
+        self.assertNotIn("above the limit", ok["detail"])
+
+    def test_no_via_above_the_floor_does_not_pass(self):
+        a2 = self._checks(worst=None)[1]["A2"]
+        self.assertIs(a2["passed"], False)
+        self.assertIn("No via above 1e-07 A could be compared with the solve, so the agreement could not be judged and this check "
+                      "does not pass;", a2["detail"])
+
+    def test_an_unknown_load_polarity_is_not_judged(self):
+        self.assertIsNone(em_core.signed_conservation([], {}, 1.0, 0.0, "power", "sink", ["metal3"], ["metal1"]))
+        detail = self._not_computed(signed=None, solve=_solve(polarity="sink"))
+        self.assertIn("load polarity as 'sink', which is neither 'draw' nor 'inject'", detail)
+
+    def test_empty_layer_lists_judge_no_pair(self):
+        for sources, loads in (((), ("metal1",)), (("metal3",), ()), ((), ())):
+            (p,) = em_core.signed_conservation([_via_row(1, 1e-3)], {_key(1): 1e-3}, 1e-3, 1e-12, "power", "draw", list(sources),
+                                               list(loads))
+            self.assertFalse(p["applicable"], (sources, loads))
+            a2 = self._checks(signed=[p], solve=_solve(sources=sources, loads=loads))[1]["A2"]
+            self.assertIs(a2["passed"], False)
+            self.assertIn("not judged, because the solve names no source layer or no load layer", a2["detail"])
+
+    def test_the_html_statistics_line_says_the_sum_is_unsigned(self):
+        text = em_ranking.build_html(em_ranking.rank(synthetic_design(), np.zeros((64, 64))))
+        self.assertIn("<li>Via current added without sign (A2u, information only), per adjacent layer pair, over supply current: ", text)
+
+    def test_a5_claims_the_tool_comparison_only_when_a2_was_computed(self):
+        claim = "; for this run, A2 reports the tool's own via comparison."
+        head = "The reviewer's one-off check covered VDD of nangate45 gcd and ibex only"
+        for kw in (dict(name="nangate45/swerv"), dict(net="VSS", net_type="ground")):
+            self.assertIn(head + claim, self._checks(**kw)[1]["A5"]["detail"])
+            self.assertIn(head + claim, self._checks(worst=0.5, **kw)[1]["A5"]["detail"])
+            self.assertTrue(self._checks(signed=None, **kw)[1]["A5"]["detail"].endswith(head + "."))
+        for kw in (dict(scale=0.5), dict(supply="quad"), dict(name="nangate45/ibex", supply="nopin")):
+            self.assertIn(head + ", at default activity with the design's own supply" + claim, self._checks(**kw)[1]["A5"]["detail"])
+        self.assertNotIn(head, self._checks()[1]["A5"]["detail"])
+
+
+class TestA2Text(unittest.TestCase):
+    def _run(self, signed, unsigned=1.0, **kw):
+        r = _result(signed=signed, **kw)
+        r["conservation"] = [{"pair": "a-b", "ratio": unsigned}]
         r["checks"] = em_ranking.build_checks(r)
         return r
 
+    def _checks(self, r):
+        return {c["id"]: c for c in r["checks"]}
+
     def _cautions(self, r):
-        return [s for s in em_ranking.build_answers(r) if "A2" in s]
+        return [s for s in em_ranking.build_answers(r) if "A2" in s and not s.startswith("2 short links")]
 
-    def test_a_failed_a2_on_a_what_if_run_explains_the_unsigned_sum_and_never_says_untrusted(self):
-        r = self._run("nopin", 1.06119)
+    def test_a_pass_gives_no_caution(self):
+        r = self._run([_pair(n_reverse=3, reverse_share=0.031)], 1.062, supply="nopin", pins_removed=1)
+        self.assertTrue(self._checks(r)["A2"]["passed"])
+        self.assertEqual(self._cautions(r), [])
+        self.assertIn("3 vias carry current against the downward direction, 3.10% of the supply current", self._checks(r)["A2"]["detail"])
+        self.assertIn("Over all layer pairs, 3 vias carry current against the downward direction.", self._checks(r)["A2"]["detail"])
+
+    def test_a_fail_is_cautioned_the_same_way_for_every_supply(self):
+        for supply in ("design", "nopin", "quad"):
+            r = self._run([_pair(ratio=0.9)], supply=supply, pins_removed=1)
+            self.assertIs(self._checks(r)["A2"]["passed"], False)
+            (text,) = self._cautions(r)
+            self.assertTrue(text.startswith("Caution: check A2 (signed via current through each layer pair equals the supply current) "
+                                            "failed, so the currents here should not be trusted. a-b: signed sum 0.9000"))
+            self.assertNotIn("reviewer", text)
+
+    def test_the_whole_interval_must_lie_inside_the_tolerance(self):
+        for pair, want in ((_pair(ratio=1.0, unknown=0.005), True), (_pair(ratio=0.995, unknown=0.008), False),
+                           (_pair(ratio=1.005, unknown=0.008), False), (_pair(ratio=1.02), False)):
+            self.assertIs(self._checks(self._run([pair]))["A2"]["passed"], want, pair)
+        detail = self._checks(self._run([_pair(unknown=0.005)]))["A2"]["detail"]
+        self.assertIn("No via whose direction is known carries current against the downward direction.", detail)
+
+    def test_pairs_that_are_not_applicable_are_not_judged_and_none_applicable_fails(self):
+        ok = self._checks(self._run([_pair(), _pair("c-d", ratio=0.5, applicable=False)]))["A2"]
+        self.assertTrue(ok["passed"])
+        self.assertIn("c-d: signed sum 0.5000", ok["detail"])
+        self.assertIn("not judged, because this pair need not carry the whole current", ok["detail"])
+        for signed in ([_pair(applicable=False)], []):
+            none = self._checks(self._run(signed))["A2"]
+            self.assertIs(none["passed"], False)
+            self.assertIn("No layer pair could be judged, which counts as a failure.", none["detail"])
+
+    def test_not_computed_is_never_a_pass_or_a_failure(self):
+        r = self._run(None, 1.0)
+        a2 = self._checks(r)["A2"]
+        self.assertIsNone(a2["passed"])
+        self.assertEqual((a2["status"], em_ranking._status(a2)), ("not computed", "not computed"))
+        self.assertEqual(a2["detail"], "this folder was extracted before the circuit solve was added; re-run extract_em_segments.py "
+                                       "with the same options.")
         (text,) = self._cautions(r)
-        self.assertIn("Check A2 (via currents add up to the supply current) failed: it adds via currents without sign, and under "
-                      "this what-if supply some via stacks carry current upward and back down, so the sum exceeds the supply current.", text)
-        self.assertIn("found the signed net current through every layer pair equal to the supply current and reproduced em.rpt's "
-                      "via currents within 1%. This tool does not compute the signed check.", text)
-        self.assertIn("metal1-metal4: 1.0612", text)
-        self.assertNotIn("should not be trusted", text)
-        self.assertNotIn("That check was not made", text)
-        self.assertEqual({c["id"]: em_ranking._status(c) for c in r["checks"]}["A2"], "FAIL")
+        self.assertEqual(text, "Check A2 (signed via current through each layer pair equals the supply current) was not computed: "
+                               + a2["detail"])
+        self.assertNotIn("Caution", text)
 
-    def test_the_same_caution_says_the_check_was_not_made_for_an_unreviewed_run(self):
-        (text,) = self._cautions(self._run("quad", 1.2, name="nangate45/gcd"))
-        self.assertIn("That check was not made for this run.", text)
-        self.assertNotIn("should not be trusted", text)
+    def test_a_folder_without_via_flow_is_ranked_as_not_computed(self):
+        self.assertIsNone(em_core.load_via_flow(os.path.join(_HERE, "no_such_folder", "via_flow.csv")))
+        r = em_ranking.rank(synthetic_design(), np.zeros((64, 64)))
+        self.assertEqual(em_ranking._status(self._checks(r)["A2"]), "not computed")
+        self.assertIn("<td>not computed</td>", em_ranking.build_html(r))
 
-    def test_a_failed_a2_on_the_design_run_keeps_the_old_caution(self):
-        (text,) = self._cautions(self._run("design", 1.2))
-        self.assertIn("Caution: check A2 failed, so the currents here should not be trusted.", text)
+    def test_the_excess_is_explained_only_for_a_passing_run_whose_numbers_agree(self):
+        why = "(the excess is current flowing against the main direction)"
+        good = _pair(n_reverse=2, reverse_share=0.03)
+        text = self._checks(self._run([good], 1.06))["A2u"]
+        self.assertEqual(text["detail"], f"a-b: 1.0600 {why} (sum of via current without sign / supply current).")
+        self.assertEqual((text["passed"], text["status"]), (None, "info"))
+        cases = ([_pair(ratio=0.9, n_reverse=2, reverse_share=0.03)], [good, _pair("c-d", ratio=0.5)],
+                 [_pair(n_reverse=2, reverse_share=0.03, abs_ratio=1.1)], [_pair()],
+                 [_pair(), _pair("c-d", n_reverse=2, reverse_share=0.03, applicable=False)], None)
+        for signed in cases:
+            self.assertNotIn(why, self._checks(self._run(signed, 1.06))["A2u"]["detail"], signed)
 
-    def test_a_failed_a1a_keeps_the_old_caution_on_a_what_if_run(self):
-        r = self._run("nopin", 1.0)
+    def test_a_failed_a1a_keeps_its_caution(self):
+        r = self._run([_pair()])
         r["via_match"] = {"matched_current_share": 0.5, "duplicate_rows": 0}
         r["checks"] = em_ranking.build_checks(r)
         self.assertTrue(any("Caution: check A1a failed, so the currents here should not be trusted." in s for s in em_ranking.build_answers(r)))
 
-    def test_via_note_is_direction_neutral_for_what_if_runs(self):
-        failed = em_ranking.via_note(_result(supply="nopin"), True)
-        self.assertEqual(failed, "Load current passes through each via level; under this what-if supply some stacks carry current "
-                                 "upward and back down (see check A2).")
-        passing = em_ranking.via_note(_result(supply="quad"), False)
-        self.assertEqual(passing, "Load current passes through each via level; under this what-if supply some stacks can carry "
-                                  "current upward and back down.")
-        self.assertNotIn("downward through", failed + passing)
-        self.assertIn("Load current passes downward through each via level", em_ranking.via_note(_result()))
 
-    def test_the_a2_detail_of_a_failing_what_if_run_carries_the_neutral_note(self):
-        detail = {c["id"]: c for c in self._run("nopin", 1.06)["checks"]}["A2"]["detail"]
-        self.assertIn("some stacks carry current upward and back down (see check A2).", detail)
-        ok = {c["id"]: c for c in self._run("nopin", 1.0)["checks"]}["A2"]["detail"]
-        self.assertIn("some stacks can carry current upward and back down.", ok)
+def _via_row(x, current, layer0="metal1", layer1="metal2"):
+    return row(layer0, x, 0.0, layer1, x, 0.0, current)
+
+
+def _key(x, layer0="metal1", layer1="metal2"):
+    return (layer0, "%.4f" % x, "0.0000", layer1, "%.4f" % x, "0.0000")
+
+
+class TestSignedConservation(unittest.TestCase):
+    ROWS = [_via_row(1, 1e-3), _via_row(2, 1e-3), _via_row(3, 1e-3), _via_row(4, 1e-3)]
+    FLOW = {_key(1): 1e-3, _key(2): -1e-3, _key(3): 1e-3, _key(4): 1e-3}
+
+    def _signed(self, rows=None, flow=None, total=2e-3, net_type="power", polarity="draw", sources=("metal3",), loads=("metal1",)):
+        return em_core.signed_conservation(rows or self.ROWS, self.FLOW if flow is None else flow, total, 1e-12, net_type, polarity,
+                                           list(sources), list(loads))
+
+    def test_a_reverse_via_is_subtracted_and_counted(self):
+        (p,) = self._signed()
+        self.assertEqual((p["pair"], p["n_reverse"], p["n_undetermined"], p["applicable"]), ("metal1-metal2", 1, 0, True))
+        for key, want in (("ratio", 1.0), ("lo", 1.0), ("hi", 1.0), ("abs_ratio", 2.0), ("reverse_share", 0.5), ("reverse_a", 1e-3),
+                          ("net_a", 2e-3)):
+            self.assertAlmostEqual(p[key], want, msg=key)
+
+    def test_a_wrong_total_shows_as_a_ratio_away_from_one(self):
+        self.assertAlmostEqual(self._signed(total=4e-3)[0]["ratio"], 0.5)
+
+    def test_unknown_directions_widen_the_interval(self):
+        flow = dict(self.FLOW)
+        del flow[_key(4)]
+        flow[_key(3)] = 1e-13
+        (p,) = self._signed(flow=flow)
+        self.assertEqual(p["n_undetermined"], 2)
+        self.assertAlmostEqual(p["undetermined_a"], 2e-3)
+        self.assertAlmostEqual(p["ratio"], 0.0)
+        self.assertAlmostEqual(p["lo"], -1.0)
+        self.assertAlmostEqual(p["hi"], 1.0)
+
+    def test_em_rpt_rows_listed_upper_layer_first_use_the_same_key(self):
+        rows = [row("metal2", r["x0"], 0.0, "metal1", r["x1"], 0.0, r["current_a"]) for r in self.ROWS]
+        self.assertAlmostEqual(self._signed(rows=rows)[0]["ratio"], 1.0)
+
+    def test_applicability_follows_the_source_and_load_layers(self):
+        self.assertTrue(self._signed(sources=("metal2",))[0]["applicable"])
+        self.assertFalse(self._signed(sources=("metal1",))[0]["applicable"])
+        self.assertFalse(self._signed(sources=("metal3", "metal1"))[0]["applicable"])
+        self.assertFalse(self._signed(loads=("metal2",))[0]["applicable"])
+
+    def test_ground_with_loads_written_as_draws_is_a_mirror_image(self):
+        (p,) = self._signed(net_type="ground")
+        self.assertAlmostEqual(p["ratio"], 1.0)
+        self.assertEqual(p["n_reverse"], 1)
+
+    def test_the_direction_follows_the_recorded_polarity(self):
+        negated = {k: -v for k, v in self.FLOW.items()}
+        for net_type in ("power", "ground"):
+            self.assertAlmostEqual(self._signed(flow=negated, net_type=net_type, polarity="inject")[0]["ratio"], 1.0)
+            self.assertAlmostEqual(self._signed(net_type=net_type, polarity="inject")[0]["ratio"], -1.0)
+
+    def test_shared_keys_are_summed_and_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "via_flow.csv")
+            with open(path, "w") as f:
+                f.write("layer0,x0,y0,layer1,x1,y1,down_a,r_ohm\n" + "metal1,1.0000,0.0000,metal2,1.0000,0.0000,2.0e-03,1.0\n" * 2
+                        + "metal1,2.0000,0.0000,metal2,2.0000,0.0000,-1.0e-03,1.0\n")
+            flow, n_multi = em_core.load_via_flow(path)
+        self.assertEqual((flow, n_multi), ({_key(1): 4e-3, _key(2): -1e-3}, 1))
+
+    def test_agreement_uses_rows_above_the_floor_and_counts_unmatched_rows(self):
+        rows = [_via_row(1, 1.01e-3), _via_row(2, 1e-3), _via_row(3, 5e-8), _via_row(9, 1e-3)]
+        out = em_core.solve_agreement(rows, {_key(1): 1e-3, _key(2): -1e-3, _key(3): 1e-3})
+        self.assertAlmostEqual(out["worst_rel"], 0.01 / 1.01)
+        self.assertEqual((out["n_compared"], out["n_unmatched"]), (2, 1))
+        self.assertIsNone(em_core.solve_agreement([_via_row(3, 5e-8)], {})["worst_rel"])
+
+
+# stacks A and D are fed from metal3; A also feeds the load at E through metal1, up via C to metal2, and down again
+NETLIST = """* Netlist for VDD on default
+R0 Node_metal3_2000_0 Node_metal2_2000_0 R=1.0
+R1 Node_metal2_2000_0 Node_metal1_2000_0 R=1.0
+R2 Node_metal1_2000_0 Node_metal1_4000_0 R=0.1
+R3 Node_metal2_4000_0 Node_metal1_4000_0 R=1.0
+R4 Node_metal2_4000_0 Node_metal2_6000_0 R=0.1
+R5 Node_metal2_6000_0 ITermNode_metal1_6000_0 R=1.0
+R6 Node_metal3_8000_0 Node_metal2_8000_0 R=1.0
+R7 Node_metal2_8000_0 ITermNode_metal1_8000_0 R=1.0
+I0 ITermNode_metal1_6000_0 0 DC 1.0e-03
+I1 ITermNode_metal1_8000_0 0 DC 1.0e-03
+V0 Node_metal3_2000_0 0 DC 1.100000
+V1 Node_metal3_8000_0 0 DC 1.100000
+.OP
+.END
+"""
+
+
+def _netlist(text):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "pg.sp")
+        with open(path, "w") as f:
+            f.write(text)
+        return em_solve.parse_pg_spice(path)
+
+
+class TestNetlist(unittest.TestCase):
+    def test_resistors_loads_and_sources_are_read(self):
+        net = _netlist(NETLIST)
+        self.assertEqual(len(net["R"]), 8)
+        self.assertEqual(net["R"][5], ("Node_metal2_6000_0", "ITermNode_metal1_6000_0", 1.0))
+        self.assertEqual(net["I"], {"ITermNode_metal1_6000_0": 1e-3, "ITermNode_metal1_8000_0": 1e-3})
+        self.assertEqual(net["V"], {"Node_metal3_2000_0": 1.1, "Node_metal3_8000_0": 1.1})
+
+    def test_an_unknown_line_fails_loudly(self):
+        with self.assertRaises(ValueError):
+            _netlist("C0 a b 1.0\n")
+
+    def test_load_polarity(self):
+        self.assertEqual(em_solve.load_polarity({"I": {"a": 1.0, "b": 0.0}}), "draw")
+        self.assertEqual(em_solve.load_polarity({"I": {"a": -1.0}}), "inject")
+        for loads in ({}, {"a": 0.0}, {"a": 1.0, "b": -1.0}):
+            with self.assertRaises(ValueError):
+                em_solve.load_polarity({"I": loads})
+
+    def test_via_flows_put_the_lower_layer_first_and_point_downward(self):
+        net = {"R": [("Node_metal2_61010_274400", "Node_metal1_62280_274400", 2.0),
+                     ("Node_metal1_0_0", "Node_metal1_10_0", 1.0)]}
+        v = {"Node_metal2_61010_274400": 1.0, "Node_metal1_62280_274400": 0.5, "Node_metal1_0_0": 1.0, "Node_metal1_10_0": 0.0}
+        self.assertEqual(em_solve.via_flows(net, v, 2000), [{
+            "layer0": "metal1", "x0": "31.1400", "y0": "137.2000", "layer1": "metal2", "x1": "30.5050", "y1": "137.2000",
+            "down_a": 0.25, "r_ohm": 2.0}])
+
+
+STUB = "R8 Node_metal3_2000_0 BPinNode_metal3_2600_0 R=1.000000e-03\n"
+
+
+class TestBlockPinNode(unittest.TestCase):
+    def _net(self):
+        return _netlist(NETLIST.replace("I0 ", STUB + "I0 "))
+
+    def test_a_stub_is_read_and_makes_no_via_even_across_layers(self):
+        net = self._net()
+        self.assertEqual(net["R"][-1], ("Node_metal3_2000_0", "BPinNode_metal3_2600_0", 1e-3))
+        net["R"].append(("Node_metal1_2000_0", "BPinNode_metal3_2600_0", 1e-3))
+        flows = em_solve.via_flows(net, {n: 0.0 for r in net["R"] for n in r[:2]}, 2000)
+        self.assertEqual(len(flows), 6)
+
+    def test_a_block_pin_node_is_not_a_load_or_source_layer(self):
+        self.assertEqual(em_solve._layers(["Node_metal3_0_0", "BPinNode_metal7_0_0", "ITermNode_metal1_0_0"]), ["metal1", "metal3"])
+
+    def test_an_unknown_node_name_stops_with_an_error(self):
+        with self.assertRaises(ValueError):
+            em_solve.via_flows({"R": [("Node_metal1_0_0", "FooNode_metal2_0_0", 1.0)]}, {}, 2000)
+        with self.assertRaises(ValueError):
+            em_solve._layers(["FooNode_metal2_0_0"])
+
+
+@unittest.skipUnless(scipy, "scipy not installed")
+class TestSolver(unittest.TestCase):
+    def test_only_the_via_that_feeds_back_up_has_a_negative_downward_current(self):
+        net = _netlist(NETLIST)
+        v, residual = em_solve.solve(net)
+        self.assertLess(residual, 1e-12)
+        flows = em_solve.via_flows(net, v, 2000)
+        self.assertEqual(len(flows), 6)
+        self.assertEqual([(f["layer0"], f["x0"], f["layer1"]) for f in flows if f["down_a"] < 0], [("metal1", "2.0000", "metal2")])
+        for f in flows:
+            self.assertAlmostEqual(abs(f["down_a"]), 1e-3)
+
+    def test_a_block_pin_stub_changes_no_via_current_or_layer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "pg.sp")
+            with open(path, "w") as f:
+                f.write(NETLIST.replace("I0 ", STUB + "I0 "))
+            em_solve.main(["--netlist", path, "--dbu", "2000", "--out-dir", tmp])
+            flow, _ = em_core.load_via_flow(os.path.join(tmp, "via_flow.csv"))
+            meta = em_core.read_json(os.path.join(tmp, "solve.json"))
+        self.assertEqual((meta["n_nodes"], meta["n_resistors"]), (11, 9))
+        self.assertEqual((meta["source_layers"], meta["load_layers"]), (["metal3"], ["metal1"]))
+        self.assertEqual(len(flow), 6)
+        for current in flow.values():
+            self.assertAlmostEqual(abs(current), 1e-3)
+
+    def test_the_written_files_give_a_signed_sum_of_one_on_power_and_on_the_ground_mirror_image(self):
+        for net_type, volts in (("power", "1.100000"), ("ground", "0.000000")):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "pg.sp")
+                with open(path, "w") as f:
+                    f.write(NETLIST.replace("1.100000", volts))
+                em_solve.main(["--netlist", path, "--dbu", "2000", "--out-dir", tmp])
+                flow, n_multi = em_core.load_via_flow(os.path.join(tmp, "via_flow.csv"))
+                meta = em_core.read_json(os.path.join(tmp, "solve.json"))
+            self.assertEqual((meta["n_nodes"], meta["n_resistors"], meta["n_sources"], n_multi), (10, 8, 2, 0))
+            self.assertEqual((meta["source_layers"], meta["load_layers"], meta["load_polarity"]), (["metal3"], ["metal1"], "draw"))
+            self.assertAlmostEqual(meta["load_sum_a"], 2e-3)
+            rows = [row(k[0], float(k[1]), float(k[2]), k[3], float(k[4]), float(k[5]), abs(a)) for k, a in flow.items()]
+            pairs = em_core.signed_conservation(rows, flow, 2e-3, 1e-12, net_type, meta["load_polarity"], meta["source_layers"],
+                                                meta["load_layers"])
+            self.assertEqual([(p["pair"], p["n_reverse"], p["applicable"]) for p in pairs],
+                             [("metal1-metal2", 1, True), ("metal2-metal3", 0, True)])
+            for p in pairs:
+                self.assertAlmostEqual(p["ratio"], 1.0)
 
 
 class TestPinShare(unittest.TestCase):
@@ -1233,7 +1578,8 @@ class TestExtractErrors(unittest.TestCase):
             self._failing_run("VDD", 1.0, supply)
             script = self.last_cmd[-1]
             self.assertLess(script.index("--geometry"), script.index("/out/run.tcl"))
-            self.assertTrue(script.endswith("grep '^V' /tmp/pg.sp > /out/sources.txt"))
+            self.assertTrue(script.endswith("grep '^V' /tmp/pg.sp > /out/sources.txt && python3 /code/em_solve.py --netlist /tmp/pg.sp "
+                                            "--dbu 2000 --out-dir /out > /out/solve.log 2>&1"))
             self.assertEqual("--make-vsrc" in script, supply == "quad")
             if supply == "quad":
                 self.assertLess(script.index("--geometry"), script.index("--make-vsrc"))
@@ -1243,7 +1589,7 @@ class TestExtractErrors(unittest.TestCase):
         self.out = os.path.join(self.tmp.name, f"out_{supply}")
 
         def fake_run(cmd, **kwargs):
-            for name in ("em.rpt", "geometry.json", "sources.txt"):
+            for name in ("em.rpt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json"):
                 open(os.path.join(self.out, name), "w").close()
             with open(os.path.join(self.out, "ir_report.txt"), "w") as f:
                 f.write(f"[em] removed {removed} block pins of VDD\n" if removed_line else "nothing\n")
@@ -1266,6 +1612,7 @@ class TestExtractErrors(unittest.TestCase):
         quad = self._ok_run("quad")
         self.assertEqual((quad["supply"], quad["pins_removed"], quad["vsrc_points_um"]), ("quad", 1, [[17.14, 5.6], [17.14, 28.0]]))
         self.assertEqual(len(quad["supply_commands"]), 1)
+        self.assertEqual(quad["solve"], "pg_spice")
         self.assertIn("odb::dbBTerm_destroy", quad["supply_commands"][0])
         self.assertNotIn("analyze_power_grid", quad["supply_commands"][0])
 
@@ -1324,13 +1671,14 @@ class TestExtractErrors(unittest.TestCase):
     def test_a_failed_run_also_removes_stale_sources_and_vsrc(self):
         self._results(sdc=True)
         os.makedirs(self.out)
-        for name in ("sources.txt", "vsrc.loc"):
+        names = ("sources.txt", "vsrc.loc", "via_flow.csv", "solve.json", "solve.log")
+        for name in names:
             open(os.path.join(self.out, name), "w").close()
         failed = subprocess.CompletedProcess([], 1, "", "")
         with mock.patch.object(extract_em_segments.subprocess, "run", return_value=failed):
             with self.assertRaises(SystemExit):
                 extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out)
-        self.assertFalse(any(os.path.exists(os.path.join(self.out, n)) for n in ("sources.txt", "vsrc.loc")))
+        self.assertFalse(any(os.path.exists(os.path.join(self.out, n)) for n in names))
 
     def _held_run(self, **meta):
         os.makedirs(self.out)
@@ -1378,7 +1726,7 @@ class TestExtractErrors(unittest.TestCase):
         self._results(sdc=True)
 
         def fake_run(cmd, **kwargs):
-            for name in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt"):
+            for name in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json"):
                 open(os.path.join(self.out, name), "w").close()
             return subprocess.CompletedProcess(cmd, 0, "", "")
 

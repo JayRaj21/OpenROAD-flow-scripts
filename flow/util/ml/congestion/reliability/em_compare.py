@@ -44,6 +44,22 @@ def _read(directory, name):
     return em_core.read_json(os.path.join(directory, name))
 
 
+def _check_status(check: dict) -> str:
+    # an A2 without signed pairs comes from a ranking made before the signed check, whatever verdict it carries
+    if check["id"] == "A2" and "pairs" not in check:
+        return "not computed"
+    return em_ranking._status(check)
+
+
+def _a2_remedy(directory: str, checks: list) -> str:
+    """What to do about a run whose A2 is not computed."""
+    if not all(os.path.exists(os.path.join(directory, n)) for n in (em_core.VIA_FLOW, em_core.SOLVE_META)):
+        return "no circuit solve in the folder; re-run extraction"
+    if any(c["id"] == "A2" and c.get("status") == "not computed" for c in checks):
+        return "the circuit solve could not be used; see that run's report"
+    return "the ranking is older than this check; re-run the ranking"
+
+
 def load_run(directory: str) -> dict:
     ranking, meta, geometry = _read(directory, "ranking.json"), _read(directory, "meta.json"), _read(directory, "geometry.json")
     canonical = json.dumps({"wires": geometry["wires"], "vias": geometry["vias"]}, sort_keys=True, separators=(",", ":"))
@@ -57,7 +73,8 @@ def load_run(directory: str) -> dict:
         "geometry_key": hashlib.sha256(canonical.encode()).hexdigest(),
         "units": {u["id"]: {"kind": u["kind"], "j": u["j_ma_cm2"], "layer": u["layer"], "x": u["x"], "y": u["y"], "rank": u["rank"]}
                   for u in ranking["units"]},
-        "checks": {c["id"]: em_ranking._status(c) for c in ranking["checks"]},
+        "checks": {c["id"]: _check_status(c) for c in ranking["checks"]},
+        "a2_remedy": _a2_remedy(directory, ranking["checks"]),
         "top_layer": ranking["assumptions"]["top_layer"], "grid_rows": ranking["grid_rows"],
         "n_unmatched_rows": ranking["design"]["n_unmatched_rows"],
     }
@@ -187,7 +204,8 @@ def summary_rows(runs: list) -> list:
         row = {"dir": r["dir"], "design": r["design"], "net": r["net"], "scale": r["activity_scale"],
                "supply": r.get("supply", "design"), "drop_pct": ir["drop_pct"] if ir else None,
                "worst_drop_v": ir["worst_drop_v"] if ir else None, "sources_total": sources["total"] if sources else None,
-               "total_current_a": r["total_current_a"], "A1a": r["checks"].get("A1a"), "A2": r["checks"].get("A2")}
+               "total_current_a": r["total_current_a"], "A1a": r["checks"].get("A1a"),
+               "A2": r["checks"].get("A2", "not computed"), "A2u": r["checks"].get("A2u", "not computed")}
         for kind in KINDS:
             unit, j, tied = _worst(r, kind)
             row.update({f"worst_{kind}_id": unit, f"worst_{kind}_j": j, f"worst_{kind}_tied": tied})
@@ -233,9 +251,13 @@ def supply_answer(ref: dict, other: dict, pair_results: dict) -> dict:
                      + (f"{src_ref['total']}" if src_ref else "not recorded") + " in the reference and "
                      + (f"{src_other['total']}" if src_other else "not recorded") + " in this run (counted from PDNSim's exported circuit).")
     for run in (ref, other):
-        if run["checks"].get("A2") == "FAIL":
-            sentences.append(f"A2 (the check that via currents add up to the {current}) fails for run "
-                             f"{os.path.basename(os.path.normpath(run['dir']))} (it sums via currents without sign; see that run's report).")
+        status, name = run["checks"].get("A2", "not computed"), os.path.basename(os.path.normpath(run["dir"]))
+        a2 = f"A2, the signed check that via currents add up to the {current},"
+        if status == "FAIL":
+            sentences.append(f"{a2} fails for run {name}.")
+        elif status == "not computed":
+            remedy = run.get("a2_remedy", "re-run the ranking; if there is no circuit solve, re-extract")
+            sentences.append(f"{a2} was not computed for run {name} ({remedy}).")
     for kind, p in pair_results.items():
         plural = em_ranking.KIND_PLURAL[kind]
         moves = rank_moves(ref, other, kind)
@@ -359,7 +381,7 @@ def build_html(report: dict) -> str:
         f"<td>{esc(r['supply'])}</td><td>{r['scale']:g}</td><td>{r['total_current_a']:.4g}</td>"
         f"<td>{_num(r['drop_pct'], '.2f')}</td><td>{_num(r['sources_total'], 'd')}</td>"
         f"<td>{esc(str(r['worst_wire_id']))} ({_num(r['worst_wire_j'], '.4g')})</td>"
-        f"<td>{esc(str(r['worst_via_id']))} ({_num(r['worst_via_j'], '.4g')})</td><td>{esc(str(r['A1a']))}</td><td>{esc(str(r['A2']))}</td></tr>"
+        f"<td>{esc(str(r['worst_via_id']))} ({_num(r['worst_via_j'], '.4g')})</td><td>{esc(str(r['A1a']))}</td><td>{esc(str(r['A2']))}</td><td>{esc(str(r['A2u']))}</td></tr>"
         for r in report["summary"]
     )
     pair_rows = "".join(
@@ -381,7 +403,8 @@ def build_html(report: dict) -> str:
         "<th>Current ratio</th><th>Rank agreement</th><th>Worst-10% in common</th><th>Same worst unit</th></tr>",
         pair_rows, "</table></div>",
         "<h2>All runs</h2><div class='t'><table><tr><th>Run</th><th>Design</th><th>Net</th><th>Supply</th><th>Activity scale</th>"
-        "<th>Total current (A)</th><th>Worst IR drop (%)</th><th>Supply points</th><th>Worst wire (J, MA/cm²)</th><th>Worst via (J, MA/cm²)</th><th>A1a</th><th>A2</th></tr>",
+        "<th>Total current (A)</th><th>Worst IR drop (%)</th><th>Supply points</th><th>Worst wire (J, MA/cm²)</th><th>Worst via (J, MA/cm²)</th><th>A1a</th><th>A2 (signed via current check)</th>"
+        "<th>A2u (via currents added without sign)</th></tr>",
         rows, "</table></div></body></html>",
     ])
 

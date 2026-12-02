@@ -19,7 +19,7 @@ def make_run(js, kind="wire", total=1.0, design="t/d", net="VDD", scale=1.0, geo
     units = {f"{prefix}{i}": {"kind": kind, "j": j, "layer": "metal1", "x": float(i), "y": 0.0, "rank": order.index(i) + 1}
              for i, j in enumerate(js)}
     return {"dir": f"/x/{name}", "design": design, "tag": "base", "net": net, "net_type": net_type, "activity_scale": scale,
-            "total_current_a": total, "power_source": {"file": "power_report.txt", "digits": 9}, "geometry_key": geometry_key, "units": units, "checks": {"A1a": "pass", "A2": "pass"}}
+            "total_current_a": total, "power_source": {"file": "power_report.txt", "digits": 9}, "geometry_key": geometry_key, "units": units, "checks": {"A1a": "pass", "A2": "pass", "A2u": "info"}}
 
 
 TEN = [float(i) for i in range(1, 11)]
@@ -113,7 +113,7 @@ class TestSummary(unittest.TestCase):
         row = em_compare.summary_rows([run])[0]
         self.assertEqual((row["worst_wire_id"], row["worst_wire_j"], row["worst_wire_tied"]), ("w1", 7.0, 2))
         self.assertEqual((row["worst_via_id"], row["worst_via_j"], row["worst_via_tied"]), ("v1", 9.0, 1))
-        self.assertEqual((row["A1a"], row["A2"], row["net"], row["scale"]), ("pass", "pass", "VDD", 1.0))
+        self.assertEqual((row["A1a"], row["A2"], row["A2u"], row["net"], row["scale"]), ("pass", "pass", "info", "VDD", 1.0))
 
     def test_class_with_no_units_has_no_worst(self):
         row = em_compare.summary_rows([make_run(TEN)])[0]
@@ -207,6 +207,51 @@ class TestFiles(unittest.TestCase):
         self.assertEqual(run["units"]["w3"], {"kind": "wire", "j": 4.0, "layer": "metal1", "x": 1.0, "y": 2.0, "rank": 1})
         self.assertEqual((run["supply"], run["ir_summary"], run["sources"]), ("design", None, None))
         self.assertEqual(run["checks"], {"A1a": "pass", "A5": "info"})
+
+    def test_an_a2_verdict_without_signed_data_is_read_as_not_computed(self):
+        d = self._dir("a")
+        path = os.path.join(d, "ranking.json")
+        with open(path) as f:
+            ranking = json.load(f)
+        for check, want in (({"passed": True}, "not computed"), ({"passed": False}, "not computed"),
+                            ({"passed": True, "pairs": []}, "pass"), ({"passed": False, "pairs": []}, "FAIL"),
+                            ({"passed": None, "status": "not computed"}, "not computed")):
+            with open(path, "w") as f:
+                json.dump(dict(ranking, checks=[{"id": "A1a", "passed": True}, dict(check, id="A2")]), f)
+            run = em_compare.load_run(d)
+            self.assertEqual((run["checks"]["A2"], run["checks"]["A1a"]), (want, "pass"), check)
+            self.assertEqual(em_compare.summary_rows([run])[0]["A2"], want)
+
+    def test_a_run_without_a2_entries_shows_not_computed_never_none(self):
+        run = em_compare.load_run(self._dir("a"))
+        row = em_compare.summary_rows([run])[0]
+        self.assertEqual((row["A2"], row["A2u"]), ("not computed", "not computed"))
+        text = em_compare.build_html(em_compare.build_compare([self._dir("b"), self._dir("c")]))
+        self.assertIn("<td>not computed</td><td>not computed</td></tr>", text)
+        self.assertNotIn("<td>None</td>", text.split("<th>A1a</th>")[1])
+
+    def test_the_remedy_depends_on_the_solve_files_and_the_ranking_age(self):
+        d = self._dir("a")
+        path = os.path.join(d, "ranking.json")
+        with open(path) as f:
+            ranking = json.load(f)
+
+        def remedy(check):
+            with open(path, "w") as f:
+                json.dump(dict(ranking, checks=[dict(check, id="A2")]), f)
+            run = em_compare.load_run(d)
+            run.update(supply="nopin", ir_summary=None, sources=None)
+            text = " ".join(em_compare.supply_answer(run, run, {})["sentences"])
+            self.assertIn(f"was not computed for run a ({run['a2_remedy']}).", text)
+            return run["a2_remedy"]
+
+        old, new = {"passed": True}, {"passed": None, "status": "not computed"}
+        for check in (old, new):
+            self.assertEqual(remedy(check), "no circuit solve in the folder; re-run extraction")
+        for name in ("via_flow.csv", "solve.json"):
+            open(os.path.join(d, name), "w").close()
+        self.assertEqual(remedy(old), "the ranking is older than this check; re-run the ranking")
+        self.assertEqual(remedy(new), "the circuit solve could not be used; see that run's report")
 
     def test_geometry_key_follows_the_geometry_only(self):
         a, b = em_compare.load_run(self._dir("a")), em_compare.load_run(self._dir("b", scale=2.0, total=9.0))
@@ -379,18 +424,30 @@ class TestSupplyAnswer(unittest.TestCase):
         sentences = em_compare.pair_sentences(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})
         self.assertTrue(any("Ranked only in the reference: w3. Ranked only in this run: w9." in t for t in sentences))
 
-    def test_a_failed_a2_in_either_run_is_named_with_that_run(self):
-        for failing in ("ref", "other", "both", "none"):
-            ref, other = ranked_run(ids(1, 2, 3), name="r_base"), ranked_run(ids(1, 2, 3), supply="nopin", name="o_nopin")
-            if failing in ("ref", "both"):
-                ref["checks"]["A2"] = "FAIL"
-            if failing in ("other", "both"):
-                other["checks"]["A2"] = "FAIL"
-            text = " ".join(em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})["sentences"])
-            note = "(it sums via currents without sign; see that run's report)."
-            self.assertEqual(text.count(note), {"ref": 1, "other": 1, "both": 2, "none": 0}[failing])
-            self.assertEqual("A2 (the check that via currents add up to the supply current) fails for run r_base " + note in text, failing in ("ref", "both"))
-            self.assertEqual("fails for run o_nopin " + note in text, failing in ("other", "both"))
+    def test_a_failed_or_missing_a2_in_either_run_is_named_with_that_run(self):
+        a2 = "A2, the signed check that via currents add up to the supply current,"
+        tails = {"FAIL": " fails for run {}.",
+                 "not computed": " was not computed for run {} (re-run the ranking; if there is no circuit solve, re-extract)."}
+        for status, tail in tails.items():
+            for failing in ("ref", "other", "both", "none"):
+                ref, other = ranked_run(ids(1, 2, 3), name="r_base"), ranked_run(ids(1, 2, 3), supply="nopin", name="o_nopin")
+                if failing in ("ref", "both"):
+                    ref["checks"]["A2"] = status
+                if failing in ("other", "both"):
+                    other["checks"]["A2"] = status
+                text = " ".join(em_compare.supply_answer(ref, other, {"wire": em_compare.compare_pair(ref, other, "wire")})["sentences"])
+                self.assertEqual(text.count(a2), {"ref": 1, "other": 1, "both": 2, "none": 0}[failing])
+                self.assertEqual(a2 + tail.format("r_base") in text, failing in ("ref", "both"))
+                self.assertEqual(a2 + tail.format("o_nopin") in text, failing in ("other", "both"))
+                self.assertNotIn("without sign", text)
+
+    def test_the_html_table_has_a_column_for_each_a2_entry(self):
+        ref = ranked_run(ids(1, 2, 3))
+        ref["checks"]["A2"] = "not computed"
+        with mock.patch.object(em_compare, "load_run", side_effect=[ref, ranked_run(ids(1, 2, 3), name="o")]):
+            text = em_compare.build_html(em_compare.build_compare(["r", "o"]))
+        self.assertIn("<th>A2 (signed via current check)</th><th>A2u (via currents added without sign)</th></tr>", text)
+        self.assertIn("<td>pass</td><td>not computed</td><td>info</td></tr>", text)
 
     def test_no_such_sentence_when_the_worst_unit_is_ranked_as_designed(self):
         answer, _, _ = self._answer(ids(*range(1, 13)))

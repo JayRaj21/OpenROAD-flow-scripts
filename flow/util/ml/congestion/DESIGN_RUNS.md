@@ -95,6 +95,63 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 (result) — Electromigration ranking, signed conservation check: passes on all 14 runs
+
+Built through plan, build, independent review, one correction round (checked
+by tests and my own replay, not by a further independent reviewer). New
+`reliability/em_solve.py` solves PDNSim's exported circuit inside the container
+(scipy 1.15.3 in the image; the host reads only `via_flow.csv` and
+`solve.json`; a swerv solve takes about 3 s and 0.8 GB). `analyze_power_grid
+-voltage_file` was confirmed useless for this (cell terminals only). Tests:
+`test_em_ranking.py` 178, `test_em_compare.py` 56, `test_thermal_inputs.py` 8,
+`test_thermal_arch.py` 13.
+
+**What A2 now checks.** For each adjacent layer pair, em.rpt's via currents,
+each given the direction from the solve, add up to the supply current (power /
+voltage) within 1%. **What it does not check:** it is not independent of PDNSim
+(magnitudes and directions are both PDNSim's model), and says nothing about the
+supply model, pin links, wire rows or individual vias beyond the gate below.
+Where no via carries current against the main direction (10 of the 14 runs) the
+signed sum equals the old unsigned one and the solve does not change the
+verdict. The old unsigned sum remains as information (A2u). Its "excess is
+reverse current" explanation follows arithmetically from A2 passing and is not
+a separate check.
+
+**Results.** All 14 runs pass: signed ratio 0.99995 to 1.00007, no via of
+unknown direction, every layer pair judged. The four what-if runs that failed
+the old check pass. Reverse current appears only in ibex and swerv `nopin` and
+`quad` (ibex nopin 3.06% of supply current in lower pairs, 29 vias, and 7.18%
+upper, 11; swerv quad 3.22%, 74, and 8.93%, 65), matching the earlier
+reviewer's solves, vias counted exactly. Ground netlists write loads as draws,
+so direction is reversed for VSS (read from the netlist and recorded, not
+inferred from the name). em.rpt, geometry.json and power_report.txt are
+byte-identical to before and every unit's J is unchanged. In gcd VSS and
+activity folders ir_report.txt gained one repeated PSM-0073 line (they predated
+`write_pg_spice`); no number changed. em.rpt against the solve: worst per-via
+difference 1.03% on swerv quad (just over the "about 1%" written in the plan;
+a 1.9e-7 A via near the 1e-7 A floor), at most 0.43% elsewhere.
+
+**One stop during the build.** Runs that keep the design's pin have a third node
+name (`BPinNode_`) in the exported circuit, which the plan did not list; the
+builder stopped and restored the folders, and the name was accepted (no load,
+source or via on those nodes).
+
+**What the review found and what changed.** A solve file from another run could
+pass (act0.5 files in the act2 folder passed while its own text reported a 54%
+difference), as could two swapped em.rpt currents. Now: if the solve's loads
+differ from the run's supply current by more than 1%, A2 is "not computed";
+and A2 fails if the worst per-via difference above 1e-7 A exceeds **5%**. That
+limit was chosen after seeing the data (real runs peak at 1.03%, the damaged
+cases ran from 34% to 115%); it only makes the check stricter. Also fixed: an
+unknown load polarity or empty source or load layers no longer pass; unlabelled
+unsigned figures; a caveat that implied checks which were not made; "None" in
+the compare table. Vias at or below 1e-07 A are outside the per-via gate. All
+four replayed wrong-pass cases no longer pass.
+
+**Next (none started).** A bump-pitch scan (`set_pdnsim_source_settings`);
+grid-to-pin links; current limits from a technology that publishes them; the
+Blech effect.
+
 ### 2026-12-02 — Electromigration ranking, signed conservation check: plan and acceptance checks (written before building)
 
 **Question.** Check A2 fails on the ibex and swerv what-if runs because it adds

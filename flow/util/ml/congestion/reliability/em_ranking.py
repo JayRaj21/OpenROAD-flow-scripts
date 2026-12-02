@@ -34,6 +34,7 @@ RATIO_CAP = 1000.0
 TOP_N = 10
 TINY_DIE_UM = 100.0
 CONSERVATION_TOLERANCE = 0.01
+VIA_AGREEMENT_LIMIT = 0.05
 KIND_NAME = {"wire": "wire", "via": "via"}
 KIND_PLURAL = {"wire": "wires", "via": "vias"}
 TIE_RELATIVE = 1e-9
@@ -43,11 +44,16 @@ PIN_LINK_CAVEAT = (
     "about as much current as the largest metal1 wire piece (reviewer's one-off check: 111% on gcd, 99.9% on ibex), so "
     "cell-pin metal may be as stressed as the headline wire piece and is not ranked."
 )
+A2_NOT_COMPUTED = ("this folder was extracted before the circuit solve was added; re-run extract_em_segments.py with the same "
+                   "options.")
+A2_LIMITS = ("This compares per layer pair totals and uses directions from PDNSim's own circuit, so it is not independent of "
+             "PDNSim and does not check the supply model, pin links or wires.")
 BALANCE_NOTE = (
     "em.rpt omits the grid-to-cell-pin links through which every load current {load} the grid, so current balance cannot "
     "be checked from em.rpt alone. An independent solve of PDNSim's own netlist (write_pg_spice) reproduced the listed "
     "currents within 0.1% (rows of at least 1e-7 A; on ibex 8 rows near 1e-7 A differed by up to 1.8%) and balanced at "
-    "every node (reviewer's one-off check on nangate45/gcd and nangate45/ibex; this tool does not repeat it)."
+    "every node (reviewer's one-off check on nangate45/gcd and nangate45/ibex; of this, the tool itself repeats only the "
+    "comparison of via currents, in check A2, when A2 is computed)."
 )
 
 
@@ -88,33 +94,110 @@ def pin_link_caveat(result):
     return PIN_LINK_CAVEAT + ("" if _reviewed(result) else _not_checked(result))
 
 
-def balance_note(result):
-    return BALANCE_NOTE.format(load=_words(result)["load"]) + ("" if _reviewed(result) else _not_checked(result))
+def balance_note(result, a2_computed=False):
+    note = BALANCE_NOTE.format(load=_words(result)["load"])
+    if _reviewed(result):
+        return note
+    d = result["design"]
+    same_net = d.get("name") in REVIEWED and d.get("net", "VDD") == "VDD"
+    scope = ", at default activity with the design's own supply" if same_net else ""
+    tail = "; for this run, A2 reports the tool's own via comparison" if a2_computed else ""
+    return f"{note} The reviewer's one-off check covered VDD of nangate45 gcd and ibex only{scope}{tail}."
 
 
-def via_note(result, a2_failed=False):
-    ground = _net_type(result) == "ground"
-    if _supply(result) == "design":
-        way = "Return current passes upward" if ground else "Load current passes downward"
-        return f"{way} through each via level; this does not test the supply model."
-    how = "carry" if a2_failed else "can carry"
-    return (f"{'Return' if ground else 'Load'} current passes through each via level; under this what-if supply some stacks {how} "
-            "current upward and back down" + (" (see check A2)." if a2_failed else "."))
+def _main_direction(result):
+    return "upward" if _net_type(result) == "ground" else "downward"
+
+
+def via_note(result, signed):
+    way = _main_direction(result)
+    n_reverse = sum(p["n_reverse"] for p in signed)
+    known = " whose direction is known" if any(p["n_undetermined"] for p in signed) else ""
+    if n_reverse:
+        text = f"Over all layer pairs, {n_reverse} vias{known} carry current against the {way} direction."
+    else:
+        text = f"No via{known} carries current against the {way} direction."
+    return f"{text} {A2_LIMITS}"
 
 
 def a2_caution(result, check):
-    if _supply(result) == "design":
-        return f"Caution: check A2 failed, so the currents here should not be trusted. {check['detail']}"
-    d, current = result["design"], _words(result)["current"]
-    reviewed = d.get("name") in ("nangate45/ibex", "nangate45/swerv") and d.get("net", "VDD") == "VDD" and _scale(result) == 1
-    return (
-        f"Check A2 (via currents add up to the {current}) failed: it adds via currents without sign, and under this what-if supply "
-        f"some via stacks carry current upward and back down, so the sum exceeds the {current}. An independent solve of PDNSim's "
-        "circuit (reviewer's one-off check on ibex and swerv nopin/quad) found the signed net current through every layer pair "
-        f"equal to the {current} and reproduced em.rpt's via currents within 1%. This tool does not compute the signed check."
-        + ("" if reviewed else " That check was not made for this run.")
-        + f" {check['detail']}"
-    )
+    return (f"Caution: check A2 (signed via current through each layer pair equals the {_words(result)['current']}) failed, so the "
+            f"currents here should not be trusted. {check['detail']}")
+
+
+def _ground_total_note(result):
+    return " (VDD's total current, power / 1.1 V)" if _net_type(result) == "ground" else ""
+
+
+def _a2_pair_text(result, p, why_not_judged):
+    text = (f"{p['pair']}: signed sum {p['ratio']:.4f} (between {p['lo']:.4f} and {p['hi']:.4f}); {p['n_reverse']} vias carry "
+            f"current against the {_main_direction(result)} direction, {p['reverse_share'] * 100:.2f}% of the "
+            f"{_words(result)['current']}; {p['n_undetermined']} vias of unknown direction carrying {p['undetermined_a']:.3g} A")
+    return text + ("" if p["applicable"] else f"; not judged, because {why_not_judged}")
+
+
+def _agreement_text(agreement):
+    floor, limit = f"{agreement['floor_a']:.0e} A", f"{VIA_AGREEMENT_LIMIT * 100:g}%"
+    worst = agreement["worst_rel"]
+    if worst is None:
+        text = f"No via above {floor} could be compared with the solve, so the agreement could not be judged and this check does not pass"
+    else:
+        text = (f"Largest difference between em.rpt's via currents and the solve, over vias above {floor}: {worst * 100:.2f}% "
+                f"(limit {limit})")
+        if worst > VIA_AGREEMENT_LIMIT:
+            text += ", above the limit, so this check fails"
+    return f"{text}; {agreement['n_unmatched']} via rows were not found in the solve."
+
+
+def _solve_unusable(result):
+    """Why the folder's circuit solve cannot be used to judge this run, or None."""
+    meta = result.get("_solve_meta")
+    if meta is None:
+        return A2_NOT_COMPUTED
+    load, total = meta["load_sum_a"], result["design"]["total_current_a"]
+    if abs(load / total - 1) > CONSERVATION_TOLERANCE:
+        return (f"the circuit solve does not belong to this run (its loads add to {load:.4g} A, this run's supply current is "
+                f"{total:.4g} A); re-extract.")
+    if result.get("_signed") is None:
+        return (f"the circuit solve records the load polarity as {meta['load_polarity']!r}, which is neither 'draw' nor 'inject'; "
+                "re-extract.")
+    return None
+
+
+def _a2_check(result):
+    check = {"id": "A2", "title": f"Signed via current through each layer pair equals the {_words(result)['current']}"}
+    reason = _solve_unusable(result)
+    if reason:
+        return dict(check, passed=None, status="not computed", detail=reason)
+    signed, agreement, meta = result["_signed"], result["_agreement"], result["_solve_meta"]
+    why = ("this pair need not carry the whole current" if meta["source_layers"] and meta["load_layers"]
+           else "the solve names no source layer or no load layer")
+    judged = [p for p in signed if p["applicable"]]
+    passed = (bool(judged) and all(p["lo"] >= 1 - CONSERVATION_TOLERANCE and p["hi"] <= 1 + CONSERVATION_TOLERANCE for p in judged)
+              and agreement["worst_rel"] is not None and agreement["worst_rel"] <= VIA_AGREEMENT_LIMIT)
+    parts = [f"{_a2_pair_text(result, p, why)}." for p in signed]
+    if not judged:
+        parts.append("No layer pair could be judged, which counts as a failure.")
+    parts.append(f"Each signed sum is divided by the {_words(result)['current']}{_ground_total_note(result)} and must lie within "
+                 f"1 +/- {CONSERVATION_TOLERANCE}.")
+    parts += [_agreement_text(agreement), via_note(result, signed), power_source_sentence(result)]
+    return dict(check, passed=passed, detail=" ".join(parts), pairs=signed, agreement=agreement)
+
+
+def _a2u_check(result, a2):
+    current = _words(result)["current"]
+    signed = {p["pair"]: p for p in result.get("_signed") or []}
+    parts = []
+    for c in result["conservation"]:
+        p = signed.get(c["pair"])
+        explained = (a2["passed"] is True and p is not None and p["applicable"] and p["n_reverse"] > 0
+                     and abs(p["abs_ratio"] - (1 + 2 * p["reverse_share"])) <= CONSERVATION_TOLERANCE)
+        why = " (the excess is current flowing against the main direction)" if explained else ""
+        parts.append(f"{c['pair']}: {c['ratio']:.4f}{why}")
+    detail = ("; ".join(parts) + f" (sum of via current without sign / {current}{_ground_total_note(result)})."
+              if parts else "no via rows found.")
+    return {"id": "A2u", "title": f"Via currents added without sign, over the {current} (information only)", "passed": None,
+            "status": "info", "detail": detail}
 
 
 def power_source_sentence(result):
@@ -281,6 +364,9 @@ def rank(design, pattern, t_base=105, flat=False):
         "pin_current_share": design["pin_stats"]["sum_a"] / design["total_current_a"],
         "via_match": design["via_match"],
         "conservation": design["conservation"],
+        "_signed": design.get("signed_conservation"),
+        "_agreement": design.get("solve_agreement"),
+        "_solve_meta": design.get("solve_meta"),
         "grid_rows": design["grid_rows"],
         "layers": _layer_summary(design),
         "max_wire_pin_layer_a": max(
@@ -342,24 +428,11 @@ def build_checks(result):
             f"after the data showed pin links are about {pin_share * 100:.0f}% of rows.",
         },
     ]
-    cons = result["conservation"]
-    off = [c for c in cons if abs(c["ratio"] - 1) > CONSERVATION_TOLERANCE]
-    a2_failed = not cons or bool(off)
+    a2 = _a2_check(result)
+    checks += [a2, _a2u_check(result, a2)]
     checks.append(
-        {
-            "id": "A2", "title": f"Via currents add up to the {w['current']}",
-            "passed": not a2_failed,
-            "detail": (
-                "; ".join(f"{c['pair']}: {c['ratio']:.4f}" for c in cons)
-                + f" (sum of via current / {w['current']}"
-                + (" (VDD's total current, power / 1.1 V)" if _net_type(result) == "ground" else "")
-                + f"; need 1 +/- {CONSERVATION_TOLERANCE}). {via_note(result, a2_failed)} {power_source_sentence(result)}"
-            )
-            if cons else "no via rows found.",
-        }
-    )
-    checks.append(
-        {"id": "A5", "title": "Current balance (information only)", "passed": None, "status": "info", "detail": balance_note(result)}
+        {"id": "A5", "title": "Current balance (information only)", "passed": None, "status": "info",
+         "detail": balance_note(result, a2["passed"] is not None)}
     )
     return checks
 
@@ -583,8 +656,10 @@ def build_answers(result):
             "metal may be inside a cell, which this report cannot see."
         )
     for c in result["checks"]:
-        if c["id"] == "A2" and not c["passed"]:
+        if c["id"] == "A2" and c["passed"] is False:
             out.append(a2_caution(result, c))
+        elif c["id"] == "A2" and c["passed"] is None:
+            out.append(f"Check A2 (signed via current through each layer pair equals the {w['current']}) was not computed: {c['detail']}")
         elif c["id"] == "A1a" and not c["passed"]:
             out.append(f"Caution: check A1a failed, so the currents here should not be trusted. {c['detail']}")
     for layer_name, g in sorted(result["grid_rows"].items()):
@@ -769,7 +844,7 @@ def build_html(result):
         f"<li>Grid rows per layer (with current / all): "
         + ", ".join(f"{esc(k)} {g['nonzero']}/{g['total']}" for k, g in sorted(result["grid_rows"].items()))
         + "</li>"
-        f"<li>Via current per adjacent layer pair over {_words(result)['current']}: "
+        f"<li>Via current added without sign (A2u, information only), per adjacent layer pair, over {_words(result)['current']}: "
         + ", ".join(f"{esc(c['pair'])} {c['ratio']:.4f}" for c in result["conservation"])
         + "</li>"
     )

@@ -7,6 +7,8 @@ Collect what the electromigration ranking needs for one routed design:
   geometry.json   power wire rectangles, via cuts and the net's own block pins (shapes) from the routed database
   sources.txt     PDNSim's supply points (voltage-source lines of write_pg_spice)
   vsrc.loc        supply points given to PDNSim (--supply quad only)
+  via_flow.csv    direction of the current in every via, from a solve of PDNSim's exported circuit (em_solve.py)
+  solve.json      summary of that solve (solve.log holds its messages)
 
 From flow/ (needs Docker; reads results/ and platforms/ read-only):
   python3 util/ml/congestion/reliability/extract_em_segments.py --design nangate45/gcd
@@ -44,7 +46,7 @@ DEFAULT_DUTY = 0.5
 SUPPLY_SUFFIX = {"design": "", "nopin": "_nopin", "quad": "_quad"}
 VSRC_SIZE_UM = 1.0  # a point snaps to the nearest top-layer node; this size window keeps it to one node
 OUTPUT_FILES = ("em.rpt", "ir_report.txt", "power_report.txt", "geometry.json", "geometry.log", "meta.json", "ranking.json", "report.html",
-                "run.tcl", "sources.txt", "vsrc.loc")
+                "run.tcl", "sources.txt", "vsrc.loc", "via_flow.csv", "solve.json", "solve.log")
 _OPENROAD = "B=$(command -v openroad || echo /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad); "
 
 
@@ -189,6 +191,7 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         + (f"python3 /code/extract_em_segments.py --make-vsrc --geometry-json /out/geometry.json --net-voltage {net_voltage:g} "
            "--out /out/vsrc.loc >> /out/geometry.log 2>&1 && " if supply == "quad" else "")
         + "$B -no_init -exit /out/run.tcl > /out/ir_report.txt 2>&1 && grep '^V' /tmp/pg.sp > /out/sources.txt"
+        + f" && python3 /code/em_solve.py --netlist /tmp/pg.sp --dbu {spec['dbu']} --out-dir /out > /out/solve.log 2>&1"
     )
     cmd = [
         "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "PYTHONDONTWRITEBYTECODE=1",
@@ -196,12 +199,13 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         "-v", f"{_HERE}:/code:ro", "-v", f"{os.path.abspath(out_dir)}:/out", IMAGE, "bash", "-c", script,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
-    needed = [os.path.join(out_dir, n) for n in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt")]
+    needed = [os.path.join(out_dir, n) for n in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json")]
     if result.returncode != 0 or not all(os.path.exists(p) for p in needed):
         raise SystemExit(
             f"Extraction failed (exit {result.returncode}). Last lines of ir_report.txt:\n"
             f"{_tail(os.path.join(out_dir, 'ir_report.txt'))}\nLast lines of geometry.log:\n"
-            f"{_tail(os.path.join(out_dir, 'geometry.log'))}\n{result.stderr[-500:]}"
+            f"{_tail(os.path.join(out_dir, 'geometry.log'))}\nLast lines of solve.log:\n"
+            f"{_tail(os.path.join(out_dir, 'solve.log'))}\n{result.stderr[-500:]}"
         )
     pins_removed, vsrc_points = 0, None
     if supply != "design":
@@ -225,7 +229,7 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
                    "tech_lef": os.path.join("platforms", platform, spec["tech_lef"]),
                    "net_type": "power" if net_voltage > 0 else "ground", "net_voltage": net_voltage,
                    "supply_voltage": spec["voltage"], "activity_scale": activity_scale,
-                   "activity_command": activity_command}, f)
+                   "activity_command": activity_command, "solve": "pg_spice"}, f)
     print(f"[em] wrote {out_dir}")
 
 

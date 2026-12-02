@@ -31,6 +31,12 @@ PROTECTED_DIRS = tuple(os.path.join(root, name) for root in (FLOW_DIR, CONGESTIO
 POWER_REPORT = "power_report.txt"
 IR_REPORT = "ir_report.txt"
 SOURCES = "sources.txt"
+VIA_FLOW = "via_flow.csv"
+SOLVE_META = "solve.json"
+AGREEMENT_FLOOR_A = 1e-7
+MAIN_DOWN = {"power": 1, "ground": -1}
+PHYSICAL_POLARITY = {"power": "draw", "ground": "inject"}
+LOAD_POLARITIES = ("draw", "inject")
 
 
 def read_json(path: str):
@@ -229,6 +235,80 @@ def current_conservation(rows: list, total_a: float) -> list:
     return [{"pair": k, "sum_a": s, "ratio": s / total_a} for k, s in sorted(sums.items())]
 
 
+def _via_key(row: dict) -> tuple:
+    """The via_flow.csv key of an em.rpt via row: lower layer first, coordinates with em.rpt's four decimals."""
+    ends = [(row["layer0"], "%.4f" % row["x0"], "%.4f" % row["y0"]), (row["layer1"], "%.4f" % row["x1"], "%.4f" % row["y1"])]
+    ends.sort(key=lambda e: _layer_index(e[0]))
+    return ends[0] + ends[1]
+
+
+def load_via_flow(path: str):
+    """(key -> netlist current from the upper to the lower layer, number of keys shared by several vias), or None."""
+    if not os.path.exists(path):
+        return None
+    flow, shared = {}, set()
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            key = tuple(r[k] for k in ("layer0", "x0", "y0", "layer1", "x1", "y1"))
+            if key in flow:
+                shared.add(key)
+            flow[key] = flow.get(key, 0.0) + float(r["down_a"])
+    return flow, len(shared)
+
+
+def signed_conservation(rows: list, flow: dict, total_a: float, zero_a: float, net_type: str, load_polarity: str,
+                        source_layers: list, load_layers: list):
+    """Per adjacent layer pair, the signed sum of em.rpt via currents over the supply current.
+
+    Positive is the main direction of the net (down for power, up for ground). Directions come from the solved netlist,
+    reversed when the netlist writes the loads with the opposite polarity to the physical one. Rows whose direction is
+    unknown widen the interval lo..hi instead of being dropped. None when the polarity is not one of LOAD_POLARITIES.
+    """
+    if load_polarity not in LOAD_POLARITIES:
+        return None
+    physical = 1 if load_polarity == PHYSICAL_POLARITY[net_type] else -1
+    toward_main = physical * MAIN_DOWN[net_type]
+    pairs = {}
+    for key, current in sorted((_via_key(r), r["current_a"]) for r in rows if r["layer0"] != r["layer1"]):
+        p = pairs.setdefault("-".join(sorted([key[0], key[3]])), {
+            "lower": _layer_index(key[0]), "net_a": 0.0, "abs_a": 0.0, "n_undetermined": 0, "undetermined_a": 0.0,
+            "n_reverse": 0, "reverse_a": 0.0})
+        p["abs_a"] += current
+        down = flow.get(key)
+        if down is None or abs(down) <= zero_a:
+            p["n_undetermined"] += 1
+            p["undetermined_a"] += current
+            continue
+        d = toward_main if down > 0 else -toward_main
+        p["net_a"] += d * current
+        if d < 0:
+            p["n_reverse"] += 1
+            p["reverse_a"] += current
+    out = []
+    for name, p in sorted(pairs.items()):
+        lower, net, unknown = p["lower"], p["net_a"], p["undetermined_a"]
+        out.append({
+            "pair": name, "net_a": net, "ratio": net / total_a, "lo": (net - unknown) / total_a, "hi": (net + unknown) / total_a,
+            "n_undetermined": p["n_undetermined"], "undetermined_a": unknown, "n_reverse": p["n_reverse"],
+            "reverse_a": p["reverse_a"], "reverse_share": p["reverse_a"] / total_a, "abs_ratio": p["abs_a"] / total_a,
+            "applicable": (bool(source_layers) and bool(load_layers) and all(_layer_index(s) > lower for s in source_layers)
+                           and all(_layer_index(s) <= lower for s in load_layers)),
+        })
+    return out
+
+
+def solve_agreement(rows: list, flow: dict) -> dict:
+    """How far em.rpt's via currents are from the solve's, over vias above AGREEMENT_FLOOR_A."""
+    listed, unmatched = {}, 0
+    for r in rows:
+        if r["layer0"] != r["layer1"]:
+            key = _via_key(r)
+            listed[key] = listed.get(key, 0.0) + r["current_a"]
+            unmatched += key not in flow
+    diffs = [abs(abs(flow[k]) - a) / a for k, a in listed.items() if k in flow and a > AGREEMENT_FLOOR_A]
+    return {"worst_rel": max(diffs, default=None), "n_compared": len(diffs), "n_unmatched": unmatched, "floor_a": AGREEMENT_FLOOR_A}
+
+
 def parse_bump(ir_report_path: str):
     """Bump pitch and size (um) from PDNSim's PSM-0073 line, or None if it is not reported."""
     with open(ir_report_path) as f:
@@ -375,12 +455,21 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
     via_rows = [r for r in rows if r["layer0"] != r["layer1"] and r["current_a"] > zero_a]
     via_total = sum(r["current_a"] for r in via_rows)
     via_matched = sum(s["current_a"] for s in built["segments"] if s["kind"] == "via")
+    signed, agreement, solve_meta = None, None, None
+    loaded = load_via_flow(os.path.join(directory, VIA_FLOW))
+    if loaded is not None:
+        flow, n_multi = loaded
+        solve_meta = read_json(os.path.join(directory, SOLVE_META))
+        signed = signed_conservation(rows, flow, total, zero_a, net_type, solve_meta["load_polarity"],
+                                     solve_meta["source_layers"], solve_meta["load_layers"])
+        agreement = dict(solve_agreement(rows, flow), n_multi=n_multi)
     return {
         "meta": meta, "geometry": geometry, "thickness": thickness, "segments": built["segments"],
         "pin_connections": pins, "unmatched": built["unmatched"], "grid_rows": built["grid_rows"],
         "total_current_a": total, "power_source": {"file": power["file"], "digits": power["digits"], "watts": power["watts"]},
         "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
         "conservation": current_conservation(rows, total), "bump": parse_bump(ir_path),
+        "signed_conservation": signed, "solve_agreement": agreement, "solve_meta": solve_meta,
         "sources": parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None,
         "ir_summary": parse_ir_summary(ir_path),
         "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
