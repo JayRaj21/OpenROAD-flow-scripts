@@ -95,6 +95,34 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration ranking, bump scan with every site kept: plan and checks (written before building)
+
+**Question.** With PDNSim's thinning turned off (`-bump_interval 1`), how do
+the ranking and IR drop change with bump spacing?
+
+**Runs.** ibex and swerv, VDD, own pin removed, interval 1, pitch/size 40/20,
+70/35, 140/70, 280/140 (8 runs). 40/20 is a newly chosen finest spacing (35/17.5
+cannot be run: whole numbers only); it is chosen here before any result.
+
+**Build.** An optional `--bump-interval N` for `--supply bumps` (folder names
+and the overwrite guard include it; runs without it keep their names). The scan
+table adds the interval and does not mix intervals in one scan table.
+
+**Checks (a failure is reported, never adjusted).** Control: `--bump-interval 3`
+at 140/70 reproduces the existing 140/70 run's em.rpt, sources.txt and
+via_flow.csv byte for byte (if it does not, 3 is not the default: report it).
+Every bump site inside the die is used (check the kept bumps against sites at
+pitch x (i + 1/2) from the source nodes; report any missing). Per run: via
+matching, signed balance check, total power equal to as designed. Existing
+folders unchanged by hash.
+
+**What will not be claimed.** Even with every site kept, the number of bumps on
+the die and the pattern's distance from the die edge still change with spacing,
+and one position per spacing remains. Report rows, distance to supply and the
+ranking statistics; say whether IR drop and top-10 retention change steadily
+with spacing only as an observation about these runs; no convergence claim; no
+realism claim; not lifetimes, not signoff.
+
 ### 2026-12-02 (result) — Electromigration ranking, bump-pitch scan: it does not measure bump pitch
 
 **Plain conclusion: the scan cannot answer the question in the plan below.**
