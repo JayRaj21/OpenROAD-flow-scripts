@@ -23,6 +23,30 @@ HOTSPOT_MIN_GRID = 8
 AXIS_TOLERANCE_UM = 1e-6
 ENDPOINT_TOLERANCE_UM = 0.001
 VIA_TOLERANCE_UM = 0.3
+SIG_TYPE = {"power": "POWER", "ground": "GROUND"}
+FLOW_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".."))
+CONGESTION_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+PROTECTED = ("results", "platforms", "data", "checkpoints")
+PROTECTED_DIRS = tuple(os.path.join(root, name) for root in (FLOW_DIR, CONGESTION_DIR) for name in PROTECTED)
+POWER_REPORT = "power_report.txt"
+IR_REPORT = "ir_report.txt"
+
+
+def read_json(path: str):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"{path} cannot be read as JSON ({type(e).__name__}: {e}); nothing was changed.") from None
+
+
+def refuse_protected(out_dir: str, option: str) -> None:
+    """Stop before writing into results/, platforms/, data/ or checkpoints/, wherever the tool is started from."""
+    target = os.path.realpath(out_dir)
+    for guarded in PROTECTED_DIRS:
+        guarded = os.path.realpath(guarded)
+        if os.path.commonpath([target, guarded]) == guarded:
+            raise SystemExit(f"{option} {out_dir} is inside {guarded}, which this tool never writes to")
 
 
 def parse_thickness(lef_path: str) -> dict:
@@ -157,12 +181,40 @@ def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = 
             "grid_rows": grid_rows}
 
 
-def total_supply_current(ir_report_path: str) -> float:
-    """Total power / supply voltage from PDNSim's own report."""
+def _digits_after_point(number: str) -> int:
+    mantissa = number.lower().split("e")[0]
+    return len(mantissa.split(".")[1]) if "." in mantissa else 0
+
+
+def read_total_power(directory: str) -> dict:
+    """Total power in W: the 9-digit report_power table (power_report.txt) when present, else PDNSim's rounded line."""
+    path = os.path.join(directory, POWER_REPORT)
+    if os.path.exists(path):
+        with open(path) as f:
+            text = f.read()
+        m = re.search(r"^Total\s+(?:[0-9.eE+-]+\s+){3}([0-9.eE+-]+)\s+[0-9.]+%", text, re.M)
+        if not m:
+            raise ValueError(f"no Total row found in {path}")
+        name = POWER_REPORT
+    else:
+        path = os.path.join(directory, IR_REPORT)
+        with open(path) as f:
+            text = f.read()
+        m = re.search(r"Total power\s*:\s*([0-9.eE+-]+)", text)
+        if not m:
+            raise ValueError(f"no Total power line found in {path}")
+        name = IR_REPORT
+    return {"watts": float(m.group(1)), "file": name, "digits": _digits_after_point(m.group(1))}
+
+
+def total_supply_current(ir_report_path: str, supply_voltage: float | None = None, power_w: float | None = None) -> float:
+    """Total power / supply voltage; the voltage comes from PDNSim's report unless given (a ground net reports 0 V)."""
     with open(ir_report_path) as f:
         text = f.read()
-    power = float(re.search(r"Total power\s*:\s*([0-9.eE+-]+)", text).group(1))
-    volts = float(re.search(r"Supply voltage\s*:\s*([0-9.eE+-]+)", text).group(1))
+    power = power_w if power_w is not None else float(re.search(r"Total power\s*:\s*([0-9.eE+-]+)", text).group(1))
+    volts = supply_voltage if supply_voltage is not None else float(re.search(r"Supply voltage\s*:\s*([0-9.eE+-]+)", text).group(1))
+    if volts <= 0:
+        raise ValueError("supply voltage is 0 V; pass the power-net voltage")
     return power / volts
 
 
@@ -244,14 +296,17 @@ def worst_overlap(score_a, score_b, frac=0.1) -> float:
 
 
 def load_design(directory: str, flow_dir: str = ".") -> dict:
-    with open(os.path.join(directory, "meta.json")) as f:
-        meta = json.load(f)
-    with open(os.path.join(directory, "geometry.json")) as f:
-        geometry = json.load(f)
+    meta = read_json(os.path.join(directory, "meta.json"))
+    geometry = read_json(os.path.join(directory, "geometry.json"))
+    net_type = meta.get("net_type", "power")
+    sig_type = geometry.get("sig_type")
+    if sig_type is not None and sig_type != SIG_TYPE[net_type]:
+        raise ValueError(f"net {meta['net']} is {net_type} in meta.json but {sig_type} in the database")
     thickness = parse_thickness(os.path.join(flow_dir, meta["tech_lef"]))
     rows = load_em_rows(os.path.join(directory, "em.rpt"))
-    ir_path = os.path.join(directory, "ir_report.txt")
-    total = total_supply_current(ir_path)
+    ir_path = os.path.join(directory, IR_REPORT)
+    power = read_total_power(directory)
+    total = total_supply_current(ir_path, meta.get("supply_voltage") if net_type == "ground" else None, power["watts"])
     zero_a = zero_current_threshold(total)
     built = build_segments(rows, geometry, thickness, zero_a)
     nonzero = sum(r["current_a"] > zero_a for r in rows)
@@ -263,7 +318,8 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
     return {
         "meta": meta, "geometry": geometry, "thickness": thickness, "segments": built["segments"],
         "pin_connections": pins, "unmatched": built["unmatched"], "grid_rows": built["grid_rows"],
-        "total_current_a": total, "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
+        "total_current_a": total, "power_source": {"file": power["file"], "digits": power["digits"], "watts": power["watts"]},
+        "zero_current_a": zero_a, "n_rows": len(rows), "n_nonzero": nonzero,
         "conservation": current_conservation(rows, total), "bump": parse_bump(ir_path),
         "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
                       "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == PIN_LAYER), default=0.0)},

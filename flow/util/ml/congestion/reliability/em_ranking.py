@@ -1,5 +1,5 @@
 """
-Rank the VDD power-grid wires and vias of a routed design by electromigration stress.
+Rank the power-grid (VDD) or ground-grid (VSS) wires and vias of a routed design by electromigration stress.
 
 Wires are ranked per grid rectangle (a rail or strap is a series line, so its weakest piece counts) and vias per
 via instance. Ranking is by Black's equation, relative to the first unit to fail in the same class, with a
@@ -37,18 +37,73 @@ CONSERVATION_TOLERANCE = 0.01
 KIND_NAME = {"wire": "wire", "via": "via"}
 KIND_PLURAL = {"wire": "wires", "via": "vias"}
 TIE_RELATIVE = 1e-9
+REVIEWED = {"nangate45/gcd", "nangate45/ibex"}
 PIN_LINK_CAVEAT = (
     "the grid-to-cell-pin links are not in em.rpt, and an independent netlist solve found the largest of them carries "
     "about as much current as the largest metal1 wire piece (reviewer's one-off check: 111% on gcd, 99.9% on ibex), so "
     "cell-pin metal may be as stressed as the headline wire piece and is not ranked."
 )
 BALANCE_NOTE = (
-    "em.rpt omits the grid-to-cell-pin links through which every load current leaves the grid, so current balance cannot "
+    "em.rpt omits the grid-to-cell-pin links through which every load current {load} the grid, so current balance cannot "
     "be checked from em.rpt alone. An independent solve of PDNSim's own netlist (write_pg_spice) reproduced the listed "
     "currents within 0.1% (rows of at least 1e-7 A; on ibex 8 rows near 1e-7 A differed by up to 1.8%) and balanced at "
     "every node (reviewer's one-off check on nangate45/gcd and nangate45/ibex; this tool does not repeat it)."
 )
-VIA_NOTE = "Load current passes downward through each via level; this does not test the supply model."
+
+
+def _net_type(result):
+    return result["design"].get("net_type", "power")
+
+
+def _scale(result):
+    return result["design"].get("activity_scale", 1.0)
+
+
+def _words(result):
+    """Words that differ between the power net (current enters the grid) and the ground net (it leaves)."""
+    if _net_type(result) == "ground":
+        return {"current": "ground return current", "to": "ground", "pins": "ground pins", "pin": "ground-pin", "flow": "leaves",
+                "load": "enters", "grid": "ground-grid", "kind": "ground"}
+    return {"current": "supply current", "to": "the supply", "pins": "power pins", "pin": "power-pin", "flow": "enters",
+            "load": "leaves", "grid": "power-grid", "kind": "power"}
+
+
+def _reviewed(result):
+    d = result["design"]
+    return d.get("name") in REVIEWED and d.get("net", "VDD") == "VDD" and _scale(result) == 1
+
+
+def _not_checked(result):
+    d = result["design"]
+    label = f"{d.get('name', 'this design')} {d.get('net', 'VDD')}" + ("" if _scale(result) == 1 else f" at {_scale(result):g}x activity")
+    return f" This was measured on VDD of nangate45 gcd and ibex only; not checked for {label}."
+
+
+def pin_link_caveat(result):
+    return PIN_LINK_CAVEAT + ("" if _reviewed(result) else _not_checked(result))
+
+
+def balance_note(result):
+    return BALANCE_NOTE.format(load=_words(result)["load"]) + ("" if _reviewed(result) else _not_checked(result))
+
+
+def via_note(result):
+    way = "Return current passes upward" if _net_type(result) == "ground" else "Load current passes downward"
+    return f"{way} through each via level; this does not test the supply model."
+
+
+def power_source_sentence(result):
+    src = result["design"]["power_source"]
+    return f"A2 uses the total power from {src['file']} ({src['digits']} digits after the decimal point)."
+
+
+def _activity_text(result):
+    s = _scale(result)
+    if s == 1:
+        return "default switching activity"
+    command = result["design"].get("activity_command")
+    return (f"input-port switching activity set to {s:g}x the default" + (f" ({command})" if command else "")
+            + "; clock activity and leakage are unchanged")
 
 
 def _tie_key(design, kind, unit):
@@ -146,6 +201,19 @@ def _layer_number(name):
     return int(m.group(1)) if m else -1
 
 
+def _overlaps(a, b):
+    return a[1] < b[3] and b[1] < a[3] and a[2] < b[4] and b[2] < a[4]
+
+
+def supply_pins(geometry, top):
+    """The net's own block pins, and how many top-layer wire rectangles overlap one of their top-layer shapes."""
+    pins = [{"name": p["name"], "n_shapes": len(p["shapes"]), "n_top_shapes": sum(s[0] == top for s in p["shapes"])}
+            for p in geometry["pins"]]
+    shapes = [s for p in geometry["pins"] for s in p["shapes"] if s[0] == top]
+    wires = [w for w in geometry["wires"] if w[0] == top]
+    return {"pins": pins, "n_top_wires": len(wires), "n_top_wires_overlapped": sum(any(_overlaps(w, s) for s in shapes) for w in wires)}
+
+
 def rank(design, pattern, t_base=105, flat=False):
     classes, units, scenarios = {}, [], []
     for kind in ("wire", "via"):
@@ -165,18 +233,21 @@ def rank(design, pattern, t_base=105, flat=False):
         for kind, r in sc["classes"].items():
             r["changed"] = r["worst_id"] != scenarios[0]["classes"][kind]["worst_id"]
     ir = design["meta"]
+    top_layer = max(design["grid_rows"], key=_layer_number, default=None)
     result = {
         "design": {
             "name": ir["design"], "tag": ir["tag"], "net": ir["net"], "die_um": design["geometry"]["die"],
             "n_rows": design["n_rows"], "n_nonzero_rows": design["n_nonzero"], "total_current_a": design["total_current_a"],
             "n_segments": len(design["segments"]), "n_unmatched_rows": len(design["unmatched"]),
+            "net_type": ir.get("net_type", "power"), "activity_scale": ir.get("activity_scale", 1.0),
+            "activity_command": ir.get("activity_command"), "power_source": design["power_source"],
         },
         "assumptions": {
             "t_base_c": t_base, "dt_c": list(DT_LIST), "ea_ev": list(EA_LIST), "n": list(N_LIST), "bump": design["bump"],
             "label_flat": flat, "pattern_cells": list(pattern.shape),
             "zero_current_a": design["zero_current_a"],
             "hotspot_grid": em_core.hotspot_grid(design["geometry"]["die"], pattern.shape[0]),
-            "top_layer": max(design["grid_rows"], key=_layer_number, default=None),
+            "top_layer": top_layer, "supply_pins": supply_pins(design["geometry"], top_layer),
         },
         "pin_stats": design["pin_stats"],
         "pin_count_share": design["pin_stats"]["count"] / design["n_nonzero"] if design["n_nonzero"] else 0.0,
@@ -210,6 +281,7 @@ def _pin_ratio(result):
 
 def build_checks(result):
     vm, ps, d = result["via_match"], result["pin_stats"], result["design"]
+    w = _words(result)
     ratio = _pin_ratio(result)
     layer = em_core.PIN_LAYER
     n_rows = d["n_nonzero_rows"]
@@ -228,13 +300,13 @@ def build_checks(result):
             "detail": f"largest pin link {ps['max_pin_layer_a']:.4g} A; largest ranked {layer} wire piece "
             f"{result['max_wire_pin_layer_a']:.4g} A; ratio "
             + ("not defined (no ranked wire piece on that layer)." if ratio is None else f"{ratio * 100:.1f}% (need at most 100%).")
-            + f" This is computed over em.rpt rows only; {PIN_LINK_CAVEAT}",
+            + f" This is computed over em.rpt rows only; {pin_link_caveat(result)}",
         },
         {
             "id": "A1c", "title": "Pin connections excluded from the ranking (reported only)", "passed": None,
             "detail": f"{ps['count']} pin connections = {result['pin_count_share'] * 100:.1f}% of current-carrying rows, "
-            f"summed current {ps['sum_a']:.4g} A = {result['pin_current_share'] * 100:.1f}% of the supply current (pieces share "
-            f"current along a path, so this is not a share of the supply); largest {ps['max_a']:.4g} A.",
+            f"summed current {ps['sum_a']:.4g} A = {result['pin_current_share'] * 100:.1f}% of the {w['current']} (pieces share "
+            f"current along a path, so this is a ratio of sums, not a share of the {w['current']}); largest {ps['max_a']:.4g} A.",
         },
         {
             "id": "A1d", "title": "Planned match share (reported only)", "passed": None,
@@ -247,17 +319,19 @@ def build_checks(result):
     off = [c for c in cons if abs(c["ratio"] - 1) > CONSERVATION_TOLERANCE]
     checks.append(
         {
-            "id": "A2", "title": "Via currents add up to the supply current",
+            "id": "A2", "title": f"Via currents add up to the {w['current']}",
             "passed": bool(cons) and not off,
             "detail": (
                 "; ".join(f"{c['pair']}: {c['ratio']:.4f}" for c in cons)
-                + f" (sum of via current / supply current; need 1 +/- {CONSERVATION_TOLERANCE}). {VIA_NOTE}"
+                + f" (sum of via current / {w['current']}"
+                + (" (VDD's total current, power / 1.1 V)" if _net_type(result) == "ground" else "")
+                + f"; need 1 +/- {CONSERVATION_TOLERANCE}). {via_note(result)} {power_source_sentence(result)}"
             )
             if cons else "no via rows found.",
         }
     )
     checks.append(
-        {"id": "A5", "title": "Current balance (information only)", "passed": None, "status": "info", "detail": BALANCE_NOTE}
+        {"id": "A5", "title": "Current balance (information only)", "passed": None, "status": "info", "detail": balance_note(result)}
     )
     return checks
 
@@ -285,26 +359,62 @@ def supply_sentence(result):
     w, h = die[2] - die[0], die[3] - die[1]
     top, dead = _top_dead(result)
     bump = a["bump"]
+    words = _words(result)
     if bump and bump["size_um"] < max(w, h):
         text = f"PDNSim assumed a bump pattern of {bump['x_pitch_um']:g} um pitch and {bump['size_um']:g} um size."
-        text += f" The bump is smaller than the die, so current enters {top} only near the bumps."
-        text += f" {top} carries no current." if dead else ""
+        text += (f" {top} carries no current." if dead
+                 else f" The bump is smaller than the die, so current {words['flow']} {top} only near the bumps.")
     elif bump:
         if dead:
             text = (
-                f"PDNSim tied every {top} node to the supply (consistent with a {bump['size_um']:g} um bump larger than the "
-                f"die); {top} carries no current and current enters through the vias below it."
+                f"PDNSim tied every {top} node to {words['to']} (consistent with a {bump['size_um']:g} um bump larger than the "
+                f"die); {top} carries no current and current {words['flow']} through the vias below it."
             )
         else:
-            text = f"PDNSim assumed a {bump['size_um']:g} um bump, larger than the die, so the supply reaches the whole die."
-    elif dead:
-        text = (
-            f"PDNSim tied every {top} node to the supply; it reported no bump pattern and the design's own power pins "
-            f"are not supply points in its network. {top} carries no current; current enters through the vias below it."
-        )
+            text = f"PDNSim assumed a {bump['size_um']:g} um bump, larger than the die, so {words['to']} reaches the whole die."
     else:
-        text = "PDNSim reported no bump pattern, and the design's own power pins are not supply points in its network."
+        text = _pin_supply_text(result, top, dead)
     return text + " This is PDNSim's supply model, not a real pad or bump layout."
+
+
+def _pin_supply_text(result, top, dead):
+    """Supply sentence when PDNSim reported no bump pattern, from the net's own pins in the geometry file."""
+    sp, words, net = result["assumptions"]["supply_pins"], _words(result), result["design"]["net"]
+    on_top = [p for p in sp["pins"] if p["n_top_shapes"]]
+    below = f" {top} carries no current; current {words['flow']} through the vias below it." if dead else ""
+    if dead and on_top:
+        names = ", ".join(p["name"] for p in on_top)
+        n = sum(p["n_top_shapes"] for p in on_top)
+        noun, have = ("pin", "has") if len(on_top) == 1 else ("pins", "have")
+        if sp["n_top_wires"] and sp["n_top_wires_overlapped"] == sp["n_top_wires"]:
+            return (
+                f"PDNSim used the design's own {names} {noun} as its supply. The {noun} {have} {n} shapes on {top}, which cover "
+                f"the {top} straps, so every {top} node is a supply point (this is the pin definition; the tool reports a bump "
+                f"pattern only when the design has no such pin).{below}"
+            )
+        return (
+            f"PDNSim reported no bump pattern. The design's own {names} {noun} {have} pin shapes on {top} ({n}), and "
+            f"{sp['n_top_wires_overlapped']} of the {sp['n_top_wires']} {top} wire rectangles overlap one of them, so which "
+            f"{top} nodes are supply points is not identified from the files.{below}"
+        )
+    text = "PDNSim reported no bump pattern, and which nodes are its supply points is not identified from the files."
+    if sp["pins"]:
+        text += f" The design's own {net} pin has no shapes on {top}."
+    if dead:
+        text += f" PDNSim ties {top} to {words['to']}.{below}"
+    return text
+
+
+def supply_dependence_sentence(result):
+    d = result["design"]
+    head = "Which pieces rank worst depends on this supply model."
+    if d.get("name") == "nangate45/ibex" and d.get("net", "VDD") == "VDD" and _scale(result) == 1:
+        return (
+            f"{head} In a one-off check on ibex VDD with its pin removed, PDNSim fell back to a bump pattern and the worst IR "
+            "drop rose from 1.0% to 18.9% (reviewer's check; the tool does not repeat it)."
+        )
+    label = f"{d.get('name', 'this design')} {d.get('net', 'VDD')}" + ("" if _scale(result) == 1 else f" at {_scale(result):g}x activity")
+    return f"{head} The pin-removal check was done on nangate45/ibex VDD only; not checked for {label}."
 
 
 def resolution_sentence(result):
@@ -362,26 +472,25 @@ def build_answers(result):
     ww, vv = _best(result, "wire"), _best(result, "via")
     ratio = _pin_ratio(result)
     layer = em_core.PIN_LAYER
+    w = _words(result)
     for u, kind in ((ww, "wire"), (vv, "via")):
         if u is None:
             continue
         where = f"{u['layer']} at (x={u['x']:.2f}, y={u['y']:.2f}) um"
-        carry = f"{u['current_a']:.4g} A ({u['share'] * 100:.2f}% of the total supply current)"
+        carry = f"{u['current_a']:.4g} A ({u['share'] * 100:.2f}% of the total {w['current']})"
         main, margin = _tie_sentences(result, kind)
         if main:
             text = f"{main} Each carries {carry}."
         elif kind == "wire":
-            text = f"The most stressed power-grid wire piece found in the grid is on {where}: {u['j_ma_cm2']:.4g} MA/cm², carrying {carry}."
+            text = f"The most stressed {w['grid']} wire piece found in the grid is on {where}: {u['j_ma_cm2']:.4g} MA/cm², carrying {carry}."
         else:
             text = f"The most stressed via is on {where}: {u['j_ma_cm2']:.4g} MA/cm², carrying {carry}."
-        if kind == "wire":
-            text += " Cell pin metal is not ranked" + (
-                f", and the largest pin link in em.rpt carries {ratio * 100:.0f}% of the current of the largest {layer} wire piece."
-                if ratio is not None else "."
-            )
         out.append(f"{text} {margin}" if margin else text)
-    if ratio is not None and ratio > 0.5:
-        out.append(f"Cell-pin metal carries nearly as much current as the largest {layer} wire piece and is not ranked.")
+    if ratio is not None:
+        out.append(
+            f"The largest short link inside cell {w['pin']} metal in em.rpt carries {ratio * 100:.0f}% of the current of the "
+            f"largest {layer} wire piece; cell-pin metal is not ranked."
+        )
     if ww and vv:
         diff = (vv["j_ma_cm2"] / ww["j_ma_cm2"] - 1) * 100
         word = "more" if diff >= 0 else "less"
@@ -391,8 +500,8 @@ def build_answers(result):
         )
     ps = result["pin_stats"]
     out.append(
-        f"{ps['count']} short links inside cell power-pin metal ({result['pin_count_share'] * 100:.1f}% of current-carrying rows) "
-        f"are left out of the ranking; the largest carries {ps['max_a']:.4g} A. This counts em.rpt rows only: {PIN_LINK_CAVEAT}"
+        f"{ps['count']} short links inside cell {w['pin']} metal ({result['pin_count_share'] * 100:.1f}% of current-carrying rows) "
+        f"are left out of the ranking; the largest carries {ps['max_a']:.4g} A. This counts em.rpt rows only: {pin_link_caveat(result)}"
     )
     if ratio is not None and ratio > 1:
         out.append(
@@ -410,8 +519,8 @@ def build_answers(result):
             )
     out.append(supply_sentence(result))
     out.append(
-        "Loads come from OpenROAD's power report with the design's clock constraints (6_final.sdc) and default switching "
-        "activity; no simulated activity."
+        "Loads come from OpenROAD's power report with the design's clock constraints (6_final.sdc) and "
+        f"{_activity_text(result)}; no simulated activity."
     )
     die = result["design"]["die_um"]
     across = max(die[2] - die[0], die[3] - die[1])
@@ -496,7 +605,7 @@ def _units_table(result, kind):
     return (
         "<div class='t'><table><tr><th>#</th><th>Layer</th><th>x / y (um)</th><th>J (MA/cm²)</th>"
         "<th>Times longer than the first to fail, n=1</th><th>Times longer than the first to fail, n=2</th>"
-        f"<th>Share of total supply current (%)</th></tr>{rows}</table></div>"
+        f"<th>Share of total {_words(result)['current']} (%)</th></tr>{rows}</table></div>"
     )
 
 
@@ -523,9 +632,9 @@ def _sensitivity_table(result, kind):
 
 GLOSSARY = [
     ("J (current density)", "Current per cross-section area of metal, in MA/cm². Higher means more wear."),
-    ("Rail / strap", "Rails are the long thin power lines in the lowest metal layer; straps are the wide lines in higher layers."),
+    ("Rail / strap", "Rails are the long thin power or ground lines in the lowest metal layer; straps are the wide lines in higher layers."),
     ("Via", "A small vertical connection between two metal layers."),
-    ("Pin connection", "A diagonal or short link inside a cell's power-pin metal, as listed in em.rpt. The links between the grid and the pin are absent from that file. Not ranked here."),
+    ("Pin connection", "A diagonal or short link inside a cell's power- or ground-pin metal, as listed in em.rpt. The links between the grid and the pin are absent from that file. Not ranked here."),
     ("Black's equation", "Failure time falls as current density rises (to the power n) and as temperature rises (by an Arrhenius factor with activation energy Ea)."),
     ("n and Ea", "Constants in Black's equation. n is the current-density exponent (1 or 2 here); Ea is the activation energy in eV (0.7 to 1.1 here)."),
     ("Times longer than the first to fail", "A unit's relative lifetime divided by the shortest relative lifetime in its class (wires or vias). 1.00x is the first to fail."),
@@ -556,12 +665,14 @@ def build_html(result):
     )
     limits = [
         supply_sentence(result),
+        supply_dependence_sentence(result),
         f"Switching activity is not simulated: total current {d['total_current_a']:.4g} A comes from OpenROAD's power report "
-        "with the design's clock constraints (6_final.sdc) and default switching activity.",
+        f"with the design's clock constraints (6_final.sdc) and {_activity_text(result)}.",
         f"Temperature and material constants are assumed: base {a['t_base_c']} °C, ΔT from 0 to {max(a['dt_c'])} °C, "
         f"Ea {min(a['ea_ev'])} to {max(a['ea_ev'])} eV, n {min(a['n'])} to {max(a['n'])}.",
         resolution_sentence(result),
-        f"Only the {d['net']} net is analysed, not the ground net.",
+        "Only the VSS (ground) net is analysed, not the power net." if _net_type(result) == "ground"
+        else f"Only the {d['net']} net is analysed, not the ground net.",
         f"Pin connections ({result['pin_stats']['count']}) are excluded, so metal inside cells is not ranked.",
         "No allowed-current limits are applied: current density is compared between units, not against a limit.",
         "No lifetimes in years are given, only 'times longer than the first to fail'. Wires and vias are never compared on lifetime.",
@@ -573,12 +684,16 @@ def build_html(result):
         f"<li>Via rows with current: {result['via_match']['n_via_rows']}; matched share of via current "
         f"{result['via_match']['matched_current_share'] * 100:.3f}%; duplicate claims {result['via_match']['duplicate_rows']}.</li>"
         f"<li>Rows at or below {a['zero_current_a']:.2g} A are treated as no current.</li>"
+        f"<li>{esc(power_source_sentence(result))}</li>"
+        f"<li>Block pins of the net: "
+        + (", ".join(f"{esc(p['name'])} ({p['n_shapes']} shapes, {p['n_top_shapes']} on {esc(str(a['top_layer']))})" for p in a["supply_pins"]["pins"]) or "none")
+        + f"; {a['supply_pins']['n_top_wires_overlapped']} of {a['supply_pins']['n_top_wires']} {esc(str(a['top_layer']))} wire rectangles overlap a pin shape.</li>"
         f"<li>Pin connections: {result['pin_stats']['count']}, summed {result['pin_stats']['sum_a']:.4g} A, largest "
         f"{result['pin_stats']['max_a']:.4g} A.</li>"
         f"<li>Grid rows per layer (with current / all): "
         + ", ".join(f"{esc(k)} {g['nonzero']}/{g['total']}" for k, g in sorted(result["grid_rows"].items()))
         + "</li>"
-        f"<li>Via current per adjacent layer pair over supply current: "
+        f"<li>Via current per adjacent layer pair over {_words(result)['current']}: "
         + ", ".join(f"{esc(c['pair'])} {c['ratio']:.4f}" for c in result["conservation"])
         + "</li>"
     )
@@ -586,7 +701,7 @@ def build_html(result):
         [
             "<!doctype html><html lang='en'><head><meta charset='utf-8'>",
             "<meta name='viewport' content='width=device-width, initial-scale=1'>",
-            f"<title>Power grid wear ranking: {esc(d['name'])}</title><style>",
+            f"<title>Power grid wear ranking: {esc(d['name'])}, {esc(d['net'])}</title><style>",
             ":root{color-scheme:light dark;--bg:#fcfcfb;--card:#fff;--fg:#0b0b0b;--mut:#52514e;--line:#e0dfda}",
             "@media(prefers-color-scheme:dark){:root{--bg:#1a1a19;--card:#242321;--fg:#fff;--mut:#c3c2b7;--line:#3a3933}}",
             "body{background:var(--bg);color:var(--fg);font:18px/1.6 system-ui,sans-serif;max-width:52rem;margin:0 auto;padding:1.5rem 1rem 3rem}",
@@ -597,13 +712,13 @@ def build_html(result):
             "th:first-child,td:first-child{text-align:left}dt{font-weight:600;margin-top:.6rem}dd{margin:0}",
             "details{margin-top:2.5rem}summary{cursor:pointer;font-weight:600}details li{font-size:.9rem;margin:.4rem 0}",
             "</style></head><body>",
-            f"<h1>Which power wires and vias wear out first? {esc(d['name'])}</h1>",
-            "<p class='mut'>A ranking of the VDD power grid by current density (how hard each piece of metal is being pushed), "
+            f"<h1>Which {_words(result)['kind']} wires and vias wear out first? {esc(d['name'])}, {esc(d['net'])}</h1>",
+            f"<p class='mut'>A ranking of the {esc(d['net'])} {_words(result)['kind']} grid by current density (how hard each piece of metal is being pushed), "
             "turned into a relative wear order with Black's equation. It ranks pieces against each other, not against a limit.</p>",
             "<h2>Short answers</h2>", answers,
             "<h2>Where the stress is</h2>",
             f"<img alt='Die map of current density' src='data:image/png;base64,{_die_map_png(result)}'>",
-            "<p class='mut'>Each line piece is a stretch of power rail or strap; each square is a via. Darker means more current per "
+            f"<p class='mut'>Each line piece is a stretch of {_words(result)['kind']} rail or strap; each square is a via. Darker means more current per "
             f"area. Rings numbered W1–W{TOP_N} and V1–V{TOP_N} mark the most stressed wires and vias, matching the tables below. "
             "The colour scale starts at 1/10,000 of the maximum.</p>",
             "<h2>The most stressed units</h2>",

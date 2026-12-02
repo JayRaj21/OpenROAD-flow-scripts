@@ -5,7 +5,8 @@ Every significant change, decision, and planned next step is recorded here so th
 be resumed from a cold start without losing context. Update it after every working session.
 
 **Resuming? Read the Changelog entry "2026-11-30 — Current state", then the newer
-"2026-12-01 (result)" entry (electromigration ranking), which is added work, not a
+"2026-12-02 (result)" entry (electromigration ranking; it corrects a supply-model
+statement in the earlier "2026-12-01 (result)" entry), which is added work, not a
 change to the thermal results.** The older "Start here" entry, the project overview
 and the "Planned Next Steps" section are out of date.
 
@@ -93,6 +94,129 @@ flow/ml/
 ---
 
 ## Changelog
+
+### 2026-12-02 (result) — Electromigration ranking: ground network, input-activity comparison and swerv added; one earlier supply-model statement corrected
+
+Built through the plan, build, validate pipeline: one planning call, one
+build, one independent review (which was also the third review of v1), one
+correction round. The correction round was checked by me (all test suites, the
+generated text of all nine runs for removed phrases, A2 on every run, results
+identical to before) but not by a further independent reviewer. New and changed
+code: `reliability/em_core.py`, `em_ranking.py`, `extract_em_segments.py`, new
+`em_compare.py`; tests `test_em_ranking.py` (110), new `test_em_compare.py`
+(28), with `test_thermal_inputs.py` (8) and `test_thermal_arch.py` (13) as
+regression. All acceptance checks from the plan entry below passed; nothing
+was stopped or adjusted. Still a ranking only, not lifetimes, not signoff;
+nangate45 only.
+
+**CORRECTION to the "2026-12-01 (result)" entry (not edited).** That entry,
+and the earlier reviewer's reading it records, said the design's own power
+pins on ibex "are not sources" in PDNSim's network. That is wrong. On ibex
+the single VDD pin has 8 shapes on metal7, which are exactly the 8 metal7
+straps, so all 240 metal7 nodes being sources is the pin's doing. In a
+reviewer's one-off test on ibex with the pin deleted, PDNSim printed the
+bump-pattern line and fell back to 70 um bumps at 140 um pitch: only 18 of
+240 metal7 nodes were then sources, the worst IR drop rose from 1.02% to
+18.94% and the largest current from 1.93 mA to 7.76 mA. So where current
+enters, and which pieces rank worst, depends strongly on the supply model.
+swerv's VDD pin has 16 shapes covering its 16 metal7 straps (a reviewer's
+netlist solve found 944 sources, all on metal7, all inside the pin); the pin
+removal test was not repeated on swerv. gcd has no power or ground pin, so it
+uses the bump pattern. The extractor now records each net's pins in
+`geometry.json`, and the supply sentence is generated from that data.
+
+**Probes (run before building).**
+- Ground: PDNSim reports "Supply voltage 0 V" for VSS whatever voltage is set
+  (three variants gave a byte-identical em.rpt), so no voltage line is written
+  for ground. VSS total power equals VDD's to 10 digits (gcd 3.409021068e-03 W,
+  ibex 3.169379383e-02 W). A reviewer's netlist solve on gcd VSS: 616 cell
+  loads summing to 3.09914 mA (= power / 1.1 V) and 12 sources at 0 V on
+  metal7. The VSS currents are the same loads returning through the ground
+  grid. The conservation check A2 uses VDD's total current (power / 1.1 V).
+- Activity: `set_power_activity -input -activity 0.1 -duty 0.5` reproduces the
+  default total power to 10 digits and em.rpt byte for byte, so the default
+  input activity is 0.1; `-global` does not. Scale s uses `-activity 0.1*s`.
+  Clock power (gcd 2.869e-4 W) and leakage (2.293e-5 W) stay fixed. On gcd
+  sequential and combinational power scale; on ibex sequential power barely
+  moves (7.90 mW at 0.5x, 8.22 mW at 2x).
+
+**Results, nangate45.** Power / current; A2 is now computed from the
+9-digit `power_report.txt` (the old 3-digit `ir_report.txt` value in
+parentheses; the old deviations were rounding).
+
+| Run | Power / current | A2 | Wires / vias ranked | Worst wire J (MA/cm^2) | Worst via J |
+|---|---|---|---|---|---|
+| gcd VDD | 3.41 mW / 3.100 mA | 1.00000 (0.9997) | 12 / 36 | 1.299 w9 | 2.435 v26 (3-stack) |
+| gcd VSS | 3.41 mW / 3.100 mA | 1.00000-1.00001 (0.9997) | 15 / 96 | 0.7611 w11 | 1.494 v47 (3-stack) |
+| gcd 0.5x input activity | 2.00 mW | 0.99998 (1.0014) | 12 / 36 | 0.7638 w9 | 1.491 v11 group |
+| gcd 2x | 6.22 mW | 0.99999 (1.0002) | 12 / 36 | 2.368 w9 | 4.441 v26 |
+| ibex VDD | 31.7 mW / 28.82 mA | 0.99999-1.00001 (0.9998) | 89 / 1116 | 1.808 w60 | 2.824 v242 (3-stack) |
+| ibex VSS | 31.7 mW / 28.82 mA | 1.00000-1.00002 (0.9998) | 91 / 1410 | 1.792 w62 | 2.997 v527 (3-stack) |
+| ibex 0.5x | 28.0 mW | 0.99999 (0.9991) | 89 / 1116 | 1.404 w60 | 2.193 v242 |
+| ibex 2x | 38.2 mW | 0.99997-1.00000 (0.9994) | 89 / 1116 | 2.486 w60 | 3.884 v242 |
+| swerv VDD | 0.143 W / 0.130 A | 1.00006 (1.0032) | 176 / 4416 | 1.585 w167 | 3.478 v186 (metal6-metal7) |
+
+For every run, via current matched is 100% with 0 duplicates and 0 unmatched
+rows. The VDD results of gcd and ibex are identical to v1 (em.rpt
+byte-identical, every unit's J identical). The top layer with no current is
+metal4 for gcd VDD and metal7 for gcd VSS, ibex and swerv. gcd's two nets have
+different grids (VDD one metal4 strap and no metal7; VSS three metal7 straps
+and two metal4), so VDD/VSS differences on gcd come from the layout, not only
+the current direction. swerv (481.8 um, no memory macros, hierarchical
+database) extracts in 37 s and ranks in about 25 s using 0.7 GB, so the
+matcher was not slow. Its worst via sits at the metal6-metal7 vias, where
+current enters from the pin, so it is a product of the supply model.
+
+**Input-activity comparison** (`em_compare.py`; ratio of total current from the
+exact power; Spearman of J; overlap of the worst 10% of units; worst unit
+unchanged). Only the activity on the design's input ports is scaled; clock
+activity and leakage are unchanged. This is not workload activity (no VCD or
+SAIF), and the current ratios are far from the scale factor because of the
+fixed parts, so the loads did not scale uniformly.
+
+| Run | Ratio | Wires: Spearman / overlap / worst | Vias: Spearman / overlap / worst |
+|---|---|---|---|
+| gcd 0.5x | 0.5875 | 0.944 / 1 of 2 / same | 0.951 / 2 of 4 / changed (near-tie, 0.34%) |
+| gcd 2x | 1.825 | 0.979 / 2 of 2 / same | 0.972 / 4 of 4 / same |
+| ibex 0.5x | 0.8826 | 0.987 / 7 of 9 / same | 0.995 / 100 of 112 / same |
+| ibex 2x | 1.2046 | 0.984 / 8 of 9 / same | 0.993 / 100 of 112 / same |
+
+Reading: the order of the ranking is stable under changes of input
+activity (Spearman at least 0.94), and the worst unit changes only for gcd vias
+at 0.5x, between two stacks 0.34% apart. This does not show stability under
+real workload activity, and the supply model matters more (see the
+correction above).
+
+**What the second review found and what was fixed.** The supply sentence for
+designs with a power pin (above); A2 and the comparison ratios were computed
+from a 3-digit power value (now the 9-digit `power_report.txt`; conservation is
+exact to about 1e-5); "switching activity" now says input-port activity; ground
+wording (the load current enters the ground grid; "of the ground return
+current"; "ground-grid wire piece"); the folder guard now anchors to the real
+`flow/` directory and also protects the extractor's `--out-dir`; a corrupt
+`meta.json` gives a one-line message; the cell-pin sentence prints the
+percentage (gcd VSS: summed in-cell pin-link current is 119.6% of the ground
+return current, a ratio of sums, not a share); the comparison says when a
+changed worst unit was a near-tie. The review also recomputed J of every unit
+in all nine runs from the raw files (own scripts) and found zero difference.
+
+**Limits (unchanged unless noted).** The supply model is PDNSim's (pin shapes
+where the design has a pin, bumps where it does not); loads are default
+switching activity with the design's clock constraints; the temperature pattern
+is HotSpot on a coarse grid with an assumed base and spread; n and Ea are
+textbook values; cell-pin metal is not ranked and the omitted grid-to-pin
+links may carry as much current as the largest metal1 wire piece (reviewer's
+one-off solve: 111% on gcd VDD, 99.9% on ibex VDD; not measured for other
+runs and stated as such in each report); no Blech effect, no allowed-current
+limits, no via-array crowding; ground and power nets analysed separately and
+never combined; one chip technology, three designs. Not tested: the `main()`
+entry points, the real Docker path beyond manual runs, and the report HTML
+beyond key phrases.
+
+**Next (none started).** Supply-layout sensitivity (the largest remaining
+uncertainty: vary the assumed source layout and see whether the top wires
+survive); exporting PDNSim's full circuit to include the grid-to-pin links;
+current limits from a technology that publishes them; the Blech effect.
 
 ### 2026-12-02 — Electromigration ranking, first pass of additions: plan and acceptance checks (written before building)
 
