@@ -25,6 +25,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import em_core  # noqa: E402
+from extract_em_segments import bump_line_matches  # noqa: E402
 
 CONGESTION_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DT_LIST = (5, 10, 20, 40)
@@ -38,6 +39,7 @@ VIA_AGREEMENT_LIMIT = 0.05
 KIND_NAME = {"wire": "wire", "via": "via"}
 KIND_PLURAL = {"wire": "wires", "via": "vias"}
 TIE_RELATIVE = 1e-9
+HIGH_DROP_PCT = 10  # a judgment call for when the supply is unworkable, not a physical or library limit
 REVIEWED = {"nangate45/gcd", "nangate45/ibex"}
 PIN_LINK_CAVEAT = (
     "the grid-to-cell-pin links are not in em.rpt, and an independent netlist solve found the largest of them carries "
@@ -381,6 +383,9 @@ def rank(design, pattern, t_base=105, flat=False):
             for s in design["segments"]
         ],
     }
+    if _supply(result) == "bumps":
+        result["design"].update(bump_pitch_um=ir["bump_pitch_um"], bump_size_um=ir["bump_size_um"])
+        result["assumptions"]["bump_reported"] = ir.get("bump_reported")
     result["checks"] = build_checks(result)
     result["answers"] = build_answers(result)
     return result
@@ -497,6 +502,48 @@ def _quad_text(result):
     )
 
 
+def _reported_bump_text(line):
+    x, y, size = line["x_pitch_um"], line["y_pitch_um"], line["size_um"]
+    if x is None:
+        return "an unreadable bump line"
+    return (f"{x:g}" if x == y else f"{x:g} by {y:g}") + f"/{size:g}"
+
+
+def _bumps_kept_text(sources, size, factor):
+    if sources is None:
+        return ""
+    count = len(em_core.bump_centres(sources["points_um"], size))
+    used = f"{count} bump was used" if count == 1 else f"{count} bumps were used"
+    return f". PDNSim kept only some bump sites (its 'reduction factor of {factor}'), so {used}"
+
+
+def high_drop_warning(drop_pct):
+    """Warning for a run whose worst IR drop is too large for its fixed loads to mean a working design; None otherwise."""
+    if drop_pct is None or drop_pct <= HIGH_DROP_PCT:
+        return None
+    return (f"Worst IR drop here is {drop_pct:.2f}%: cells this far below supply would not run at the assumed power, and PDNSim's "
+            "solve keeps the loads fixed regardless, so the currents and the ranking in this run describe an unworkable supply, "
+            "not a design that could operate.")
+
+
+def _bumps_text(result):
+    a, d = result["assumptions"], result["design"]
+    pitch, size = d["bump_pitch_um"], d["bump_size_um"]
+    removed = (f"the design's own {d['net']} pin was removed ({d['pins_removed']} removed) and" if d.get("pins_removed")
+               else f"the design has no {d['net']} pin, so none was removed, and")
+    text = f"What-if supply layout: {removed} PDNSim was told to use bumps of {pitch:g} um pitch and {size:g} um size"
+    lines = (a.get("bump_reported") or {}).get("lines") or []
+    clause = _sources_clause(a.get("sources"))
+    shown = ", ".join(dict.fromkeys(_reported_bump_text(line) for line in lines))
+    if lines and all(bump_line_matches(line, pitch, size) for line in lines):
+        factor = ", ".join(dict.fromkeys(line["reduction"] or "not stated" for line in lines))
+        text += f"; it reported {shown} with a reduction factor of {factor}"
+        text += _bumps_kept_text(a.get("sources"), size, factor)
+        return text + (f"; {clause}." if clause else ".")
+    text += f"; it reported {shown}, which is not what was requested" if lines else "; it printed no bump pattern line"
+    return text + (f"; {clause}" if clause else "") + ". Treat this run with caution."
+
+
 def supply_sentence(result):
     a, die = result["assumptions"], result["design"]["die_um"]
     w, h = die[2] - die[0], die[3] - die[1]
@@ -507,6 +554,8 @@ def supply_sentence(result):
         return f"{_nopin_text(result)} {WHAT_IF_END}"
     if _supply(result) == "quad":
         return f"{_quad_text(result)} {WHAT_IF_END}"
+    if _supply(result) == "bumps":
+        return f"{_bumps_text(result)} {WHAT_IF_END}"
     if bump and bump["size_um"] < max(w, h):
         text = f"PDNSim assumed a bump pattern of {bump['x_pitch_um']:g} um pitch and {bump['size_um']:g} um size."
         text += (f" {top} carries no current." if dead
@@ -555,8 +604,12 @@ def _pin_supply_text(result, top, dead):
 
 def supply_dependence_sentence(result):
     d, ir = result["design"], result["assumptions"].get("ir_summary")
-    scenario = {"design": "the design's own supply", "nopin": f"a what-if layout with the design's own {d.get('net', 'VDD')} pin removed",
-                "quad": "a what-if layout with supply points near the die quadrant centres"}[_supply(result)]
+    removed = f"a what-if layout with the design's own {d.get('net', 'VDD')} pin removed"
+    if _supply(result) == "bumps":
+        scenario = f"{removed} and bumps at {d['bump_pitch_um']:g} um pitch"
+    else:
+        scenario = {"design": "the design's own supply", "nopin": removed,
+                    "quad": "a what-if layout with supply points near the die quadrant centres"}[_supply(result)]
     drop = f"; worst IR drop here {ir['drop_pct']:.2f}% (from PDNSim's report)" if ir else ""
     return (
         f"Which pieces rank worst can depend on where current {_words(result)['flow']} the grid. This run uses {scenario}{drop}. How far the top "
@@ -620,6 +673,10 @@ def build_answers(result):
     ratio = _pin_ratio(result)
     layer = em_core.PIN_LAYER
     w = _words(result)
+    ir = result["assumptions"].get("ir_summary")
+    warning = high_drop_warning(ir["drop_pct"] if ir else None)
+    if warning:
+        out.append(warning)
     for u, kind in ((ww, "wire"), (vv, "via")):
         if u is None:
             continue

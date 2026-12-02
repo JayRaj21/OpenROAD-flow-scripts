@@ -4,8 +4,8 @@ Compare electromigration rankings of several runs of one design, and tabulate ru
 The first directory is the reference; each other directory is compared with it unit by unit (same wire and via ids)
 when it is the same design, tag, net and geometry, for example the same design at another switching-activity scale or
 with a what-if supply layout (extract_em_segments.py --supply). A run with another supply gets an answer block on whether
-the list of worst wires and vias survives the change. Runs that are not comparable are listed with the reason. The
-summary table covers every run.
+the list of worst wires and vias survives the change. Two or more comparable --supply bumps runs also get a bump-pitch
+scan table. Runs that are not comparable are listed with the reason. The summary table covers every run.
 
 From flow/, after em_ranking.py has been run on every directory:
   python3 util/ml/congestion/reliability/em_compare.py --dirs util/ml/congestion/experiments/em/nangate45_gcd_base \\
@@ -38,6 +38,30 @@ SUPPLY_TITLE = "Does the list of worst wires and vias survive a different supply
 SUPPLY_NAME = {"design": "the design's own supply", "nopin": "a layout with the design's own pin removed", "quad": "a layout with supply points near the die quadrant centres"}
 NOT_RANKED = "not ranked (no current above the zero threshold)"
 KINDS = ("wire", "via")
+SCAN_TITLE = "Bump-pitch scan"
+NUMBER_WORD = {2: "two", 3: "three", 4: "four"}
+
+
+def _supply_name(run: dict) -> str:
+    if run["supply"] == "bumps":
+        return (f"a layout with the design's own pin removed and bumps at {run['bump_pitch_um']:g} um pitch and "
+                f"{run['bump_size_um']:g} um size")
+    return SUPPLY_NAME[run["supply"]]
+
+
+def _join(items: list) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _bump_factor(meta: dict) -> dict:
+    if meta.get("supply") != "bumps":
+        return {}
+    lines = (meta.get("bump_reported") or {}).get("lines") or []
+    return {"bump_factor": ", ".join(dict.fromkeys(line["reduction"] for line in lines if line["reduction"])) or None}
+
+
+def _bump_fields(source: dict) -> dict:
+    return {k: source[k] for k in ("bump_pitch_um", "bump_size_um")} if source.get("supply") == "bumps" else {}
 
 
 def _read(directory, name):
@@ -76,7 +100,8 @@ def load_run(directory: str) -> dict:
         "checks": {c["id"]: _check_status(c) for c in ranking["checks"]},
         "a2_remedy": _a2_remedy(directory, ranking["checks"]),
         "top_layer": ranking["assumptions"]["top_layer"], "grid_rows": ranking["grid_rows"],
-        "n_unmatched_rows": ranking["design"]["n_unmatched_rows"],
+        "n_unmatched_rows": ranking["design"]["n_unmatched_rows"], "die_um": geometry.get("die"), **_bump_fields(meta),
+        **_bump_factor(meta),
     }
 
 
@@ -205,12 +230,119 @@ def summary_rows(runs: list) -> list:
                "supply": r.get("supply", "design"), "drop_pct": ir["drop_pct"] if ir else None,
                "worst_drop_v": ir["worst_drop_v"] if ir else None, "sources_total": sources["total"] if sources else None,
                "total_current_a": r["total_current_a"], "A1a": r["checks"].get("A1a"),
-               "A2": r["checks"].get("A2", "not computed"), "A2u": r["checks"].get("A2u", "not computed")}
+               "A2": r["checks"].get("A2", "not computed"), "A2u": r["checks"].get("A2u", "not computed"), **_bump_fields(r)}
         for kind in KINDS:
             unit, j, tied = _worst(r, kind)
             row.update({f"worst_{kind}_id": unit, f"worst_{kind}_j": j, f"worst_{kind}_tied": tied})
         rows.append(row)
     return rows
+
+
+def _bump_runs(ref: dict, runs: list) -> list:
+    """Comparable --supply bumps runs, finest pitch first."""
+    return sorted((r for r in runs if r.get("supply") == "bumps" and comparable(ref, r)[0]),
+                  key=lambda r: (r["bump_pitch_um"], r["bump_size_um"]))
+
+
+def _kept(base: dict, other: dict, kind: str):
+    moves = rank_moves(base, other, kind)
+    return kept_in_top(moves, len(moves)) if moves else None
+
+
+def _supply_geometry(run: dict) -> dict:
+    """Bumps kept and how far the die is from its supply nodes; None where the run does not record what is needed."""
+    sources, size, die = run.get("sources"), run.get("bump_size_um"), run.get("die_um")
+    centres = em_core.bump_centres(sources["points_um"], size) if sources and size else None
+    distance = em_core.supply_distance(die, sources["points_um"]) if sources and die else None
+    return {"bumps_kept": None if centres is None else len(centres), "bump_centres_um": centres,
+            "dist_mean_um": distance["mean_um"] if distance else None, "dist_max_um": distance["max_um"] if distance else None}
+
+
+def scan_reference(ref: dict):
+    """The as-designed reference's row for the distance columns; None when the reference is another supply."""
+    if ref.get("supply") != "design":
+        return None
+    ir = ref.get("ir_summary")
+    return dict(_supply_geometry(ref), drop_pct=ir["drop_pct"] if ir else None)
+
+
+def scan_rows(ref: dict, runs: list) -> list:
+    bumps = _bump_runs(ref, runs)
+    if len(bumps) < 2:
+        return []
+    finest, rows = bumps[0], []
+    for r in bumps:
+        ir, sources = r.get("ir_summary"), r.get("sources")
+        row = {"pitch_um": r["bump_pitch_um"], "size_um": r["bump_size_um"], "sources_total": sources["total"] if sources else None,
+               "sources_by_layer": sources["by_layer"] if sources else None, "drop_pct": ir["drop_pct"] if ir else None,
+               "A1a": r["checks"].get("A1a"), "A2": r["checks"].get("A2", "not computed"), "reduction": r.get("bump_factor"),
+               **_supply_geometry(r)}
+        for kind in KINDS:
+            unit, j, _ = _worst(r, kind)
+            row.update({f"worst_{kind}_id": unit, f"worst_{kind}_j": j, f"kept_vs_ref_{kind}": _kept(ref, r, kind),
+                        f"kept_vs_finest_{kind}": "—" if r is finest else _kept(finest, r, kind),
+                        f"spearman_vs_ref_{kind}": compare_pair(ref, r, kind)["spearman"]})
+        rows.append(row)
+    return rows
+
+
+def _distance_orders_drop(table: list) -> bool:
+    """Whether sorting the rows by mean distance to a supply node also sorts them by worst IR drop, with no ties."""
+    if any(r["dist_mean_um"] is None or r["drop_pct"] is None for r in table):
+        return False
+    ordered = sorted(table, key=lambda r: r["dist_mean_um"])
+    return all(a["dist_mean_um"] < b["dist_mean_um"] and a["drop_pct"] < b["drop_pct"] for a, b in zip(ordered, ordered[1:]))
+
+
+def _scan_layout_sentence(rows: list, reference) -> str:
+    factors = ", ".join(dict.fromkeys(r["reduction"] for r in rows if r["reduction"]))
+    factor = f" (its 'reduction factor of {factors}')" if factors else ""
+    counts = [r["bumps_kept"] for r in rows]
+    here = "" if None in counts else f" (here {_join([str(c) for c in counts])} bumps)"
+    chiefly = (", chiefly how far the die is from its nearest bump,"
+               if _distance_orders_drop(rows + ([reference] if reference else [])) else "")
+    return ("Supply nodes are top-layer nodes under the bumps PDNSim kept, not bumps. PDNSim keeps only some bump sites"
+            f"{factor} at fixed positions, so changing the pitch also changes how many bumps there are and where they sit{here}. "
+            f"Differences between rows reflect those particular layouts{chiefly} and cannot be read as an effect of pitch.")
+
+
+def _scan_tie_sentence(ref: dict, bumps: list):
+    """Caveat on the kept counts from tied via stacks and tied top-10 cuts; None when neither occurs."""
+    bases = [("the reference", ref), ("the finest-pitch run", bumps[0])]
+    bases += [(f"the {r['bump_pitch_um']:g}/{r['bump_size_um']:g} um run", r) for r in bumps[1:]]
+    bases = bases[:1] + [(label, base) for label, base in bases[1:] if base is not ref]
+    distinct, cuts, shown = [], {}, 0
+    for kind in KINDS:
+        for label, base in bases:
+            moves = rank_moves(base, base, kind)
+            if not moves:
+                continue
+            info = cut_info(base, moves, kind)
+            if info["cut_in_tie"]:
+                cuts.setdefault(kind, []).append(f"in {label}")
+            if kind == "via" and (base is ref or base is bumps[0]):
+                shown = len(moves)
+                distinct.append((info["distinct_j_top"], len(moves), label))
+    parts = []
+    if any(d < n for d, n, _ in distinct):
+        counts = " and ".join(f"{d} in {label}" for d, _, label in distinct)
+        parts.append(f"vias come in tied stacks (distinct J values among the {shown} worst vias: {counts})")
+    if cuts:
+        where = ", and for ".join(f"{em_ranking.KIND_PLURAL[kind]} {_join(places)}" for kind, places in cuts.items())
+        parts.append(f"the top-{TOP_N} cut falls inside a tie for {where}")
+    if not parts:
+        return None
+    text = " and ".join(parts)
+    return f"{text[0].upper()}{text[1:]}, so read the kept counts with that in mind."
+
+
+def scan_sentences(ref: dict, runs: list, rows: list) -> list:
+    count = NUMBER_WORD.get(len(rows), str(len(rows)))
+    out = [_scan_layout_sentence(rows, scan_reference(ref)),
+           f"{count.capitalize()} pitches, one bump position pattern each, with bump count and position changing along with pitch; "
+           "this is not a convergence study."]
+    tie = _scan_tie_sentence(ref, _bump_runs(ref, runs))
+    return out + ([tie] if tie else [])
 
 
 def _scale_ratio(ref, other):
@@ -240,7 +372,7 @@ def supply_answer(ref: dict, other: dict, pair_results: dict) -> dict:
     sentences, classes = [], {}
     current = "ground return current" if ref["net_type"] == "ground" else "supply current"
     ratio = other["total_current_a"] / ref["total_current_a"]
-    sentences.append(f"{label} uses {SUPPLY_NAME[other['supply']]}, against {SUPPLY_NAME[ref['supply']]} in the reference. "
+    sentences.append(f"{label} uses {_supply_name(other)}, against {_supply_name(ref)} in the reference. "
                      f"Total supply current is {ratio:.3f}x the reference (the loads are the same, so this should be 1.000).")
     ir_ref, ir_other = ref.get("ir_summary"), other.get("ir_summary")
     if ir_ref and ir_other:
@@ -274,7 +406,7 @@ def supply_answer(ref: dict, other: dict, pair_results: dict) -> dict:
                  f"left out of the agreement; {absent} of this run's top {len(moves)} are not ranked in the reference."
                  + _only_text(p))
         if p["worst_other"] and p["worst_other"][0] not in ref["units"]:
-            where = "as designed" if ref["supply"] == "design" else SUPPLY_NAME[ref["supply"]]
+            where = "as designed" if ref["supply"] == "design" else _supply_name(ref)
             text += f" The worst {kind} here ({p['worst_other'][0]}) carries no current in the reference run ({where})."
         info = cut_info(ref, moves, kind)
         clause = _cut_clause(kind, info, len(moves))
@@ -329,6 +461,11 @@ def pair_sentences(ref: dict, other: dict, pair_results: dict) -> list:
     return out
 
 
+def _high_drop_warnings(runs: list) -> list:
+    found = [(r["dir"], em_ranking.high_drop_warning(r["ir_summary"]["drop_pct"])) for r in runs if r.get("ir_summary")]
+    return [f"{os.path.basename(os.path.normpath(d))}: {warning}" for d, warning in found if warning]
+
+
 def build_compare(dirs: list) -> dict:
     runs = [load_run(d) for d in dirs]
     ref, pairs, skipped = runs[0], [], []
@@ -343,12 +480,25 @@ def build_compare(dirs: list) -> dict:
         if ref["supply"] != other["supply"]:
             entry["supply_answer"] = supply_answer(ref, other, results)
         pairs.append(entry)
-    return {"reference": ref["dir"], "summary": summary_rows(runs), "pairs": pairs, "not_comparable": skipped,
-            "runs": [{k: v for k, v in r.items() if k not in ("units", "grid_rows")} for r in runs]}
+    report = {"reference": ref["dir"], "summary": summary_rows(runs), "pairs": pairs, "not_comparable": skipped,
+              "runs": [{k: v for k, v in r.items() if k not in ("units", "grid_rows")} for r in runs]}
+    rows = scan_rows(ref, runs)
+    if rows:
+        report.update(scan=rows, scan_reference=scan_reference(ref), scan_sentences=scan_sentences(ref, runs, rows))
+    warnings = _high_drop_warnings(runs)
+    if warnings:
+        report["warnings"] = warnings
+    return report
 
 
 def _num(v, fmt):
     return "n/a" if v is None else format(v, fmt)
+
+
+def _supply_cell(row: dict) -> str:
+    if row["supply"] == "bumps":
+        return f"bumps {row['bump_pitch_um']:g}/{row['bump_size_um']:g}"
+    return row["supply"]
 
 
 def _moves_table(kind, moves, other_label):
@@ -363,10 +513,51 @@ def _moves_table(kind, moves, other_label):
             f"<th>J in the reference (MA/cm²)</th><th>J in this run (MA/cm²)</th></tr>{rows}</table></div>")
 
 
+def _scan_reference_html(reference, columns: tuple) -> str:
+    if reference is None:
+        return ""
+    filled = {"Pitch (um)": "as designed (reference)", "Worst IR drop (%)": _num(reference["drop_pct"], ".2f"),
+              "Mean distance to a supply node (um)": _num(reference["dist_mean_um"], ".0f"),
+              "Max distance to a supply node (um)": _num(reference["dist_max_um"], ".0f")}
+    return "<tr>" + "".join(f"<td>{filled.get(h, '—')}</td>" for h in columns) + "</tr>"
+
+
+def _centres_text(centres) -> str:
+    return "n/a" if centres is None else "; ".join(f"({x:.0f}, {y:.0f})" for x, y in centres)
+
+
+def _scan_html(report: dict) -> str:
+    if "scan" not in report:
+        return ""
+    esc = html.escape
+    rows = "".join(
+        f"<tr><td>{r['pitch_um']:g}</td><td>{r['size_um']:g}</td><td>{_num(r['sources_total'], 'd')}</td>"
+        f"<td>{esc(', '.join(f'{k} ({n})' for k, n in sorted((r['sources_by_layer'] or {}).items())) or 'n/a')}</td>"
+        f"<td>{_num(r['bumps_kept'], 'd')}</td><td>{_centres_text(r['bump_centres_um'])}</td>"
+        f"<td>{_num(r['dist_mean_um'], '.0f')}</td><td>{_num(r['dist_max_um'], '.0f')}</td>"
+        f"<td>{_num(r['drop_pct'], '.2f')}</td>"
+        + "".join(f"<td>{esc(str(r[f'worst_{k}_id']))} ({_num(r[f'worst_{k}_j'], '.4g')})</td>" for k in KINDS)
+        + "".join(f"<td>{'n/a' if r[f'{key}_{k}'] is None else r[f'{key}_{k}']}</td>"
+                  for key in ("kept_vs_ref", "kept_vs_finest") for k in KINDS)
+        + "".join(f"<td>{_num(r[f'spearman_vs_ref_{k}'], '.3f')}</td>" for k in KINDS)
+        + f"<td>{esc(str(r['A1a']))}</td><td>{esc(str(r['A2']))}</td></tr>"
+        for r in report["scan"]
+    )
+    columns = (
+        "Pitch (um)", "Size (um)", "Supply nodes under bumps", "By layer", "Bumps kept", "Bump centres (um)",
+        "Mean distance to a supply node (um)", "Max distance to a supply node (um)", "Worst IR drop (%)", "Worst wire (J, MA/cm²)",
+        "Worst via (J, MA/cm²)", f"Wires kept in the reference's top {TOP_N}", f"Vias kept in the reference's top {TOP_N}",
+        f"Wires kept in the finest pitch's top {TOP_N}", f"Vias kept in the finest pitch's top {TOP_N}",
+        "Wire rank agreement with the reference", "Via rank agreement with the reference", "A1a", "A2")
+    head = "".join(f"<th>{h}</th>" for h in columns)
+    return (f"<h2>{SCAN_TITLE}</h2>" + "".join(f"<p>{esc(t)}</p>" for t in report["scan_sentences"])
+            + f"<div class='t'><table><tr>{head}</tr>{_scan_reference_html(report['scan_reference'], columns)}{rows}</table></div>")
+
+
 def build_html(report: dict) -> str:
     esc = html.escape
-    answers = [s for p in report["pairs"] for s in p["sentences"]]
-    answers += [f"{os.path.basename(os.path.normpath(s['dir']))} was not compared with the reference: {s['reason']}." for s in report["not_comparable"]]
+    answers = report.get("warnings", []) + [s for p in report["pairs"] for s in p["sentences"]]
+    answers +=[f"{os.path.basename(os.path.normpath(s['dir']))} was not compared with the reference: {s['reason']}." for s in report["not_comparable"]]
     if any(p["scale_ratio"] != 1 for p in report["pairs"]):
         answers.append("The activity change is applied to the input-port switching activity of OpenROAD's power report (clock activity and leakage are unchanged); it does not stand for real workload activity (no VCD or SAIF).")
     cards = "".join(f"<div class='card'><p>{esc(t)}</p></div>" for t in answers)
@@ -378,7 +569,7 @@ def build_html(report: dict) -> str:
     )
     rows = "".join(
         f"<tr><td>{esc(os.path.basename(os.path.normpath(r['dir'])))}</td><td>{esc(r['design'])}</td><td>{esc(r['net'])}</td>"
-        f"<td>{esc(r['supply'])}</td><td>{r['scale']:g}</td><td>{r['total_current_a']:.4g}</td>"
+        f"<td>{esc(_supply_cell(r))}</td><td>{r['scale']:g}</td><td>{r['total_current_a']:.4g}</td>"
         f"<td>{_num(r['drop_pct'], '.2f')}</td><td>{_num(r['sources_total'], 'd')}</td>"
         f"<td>{esc(str(r['worst_wire_id']))} ({_num(r['worst_wire_j'], '.4g')})</td>"
         f"<td>{esc(str(r['worst_via_id']))} ({_num(r['worst_via_j'], '.4g')})</td><td>{esc(str(r['A1a']))}</td><td>{esc(str(r['A2']))}</td><td>{esc(str(r['A2u']))}</td></tr>"
@@ -398,7 +589,7 @@ def build_html(report: dict) -> str:
         "th:first-child,td:first-child{text-align:left}.t{overflow-x:auto}",
         "</style></head><body><h1>Power grid wear ranking comparison</h1>",
         f"<p>Reference: {esc(os.path.basename(os.path.normpath(report['reference'])))}.</p>",
-        "<h2>Short answers</h2>", cards, supply,
+        "<h2>Short answers</h2>", cards, _scan_html(report), supply,
         "<h2>Against the reference</h2><div class='t'><table><tr><th>Run</th><th>Class</th><th>Units in common</th>"
         "<th>Current ratio</th><th>Rank agreement</th><th>Worst-10% in common</th><th>Same worst unit</th></tr>",
         pair_rows, "</table></div>",
@@ -421,11 +612,15 @@ def main():
         json.dump(report, f, allow_nan=False)
     with open(os.path.join(args.out, "compare.html"), "w") as f:
         f.write(build_html(report))
+    for s in report.get("warnings", []):
+        print(f"[em] {s}")
     for p in report["pairs"]:
         for s in p["sentences"]:
             print(f"[em] {s}")
         for s in p.get("supply_answer", {}).get("sentences", []):
             print(f"[em] {s}")
+    for s in report.get("scan_sentences", []):
+        print(f"[em] {s}")
     for s in report["not_comparable"]:
         print(f"[em] {s['dir']}: not compared: {s['reason']}")
     print(f"[em] wrote {args.out}/compare.json and compare.html")

@@ -1545,7 +1545,7 @@ class TestExtractErrors(unittest.TestCase):
         self._results(sdc=True)
         with mock.patch.object(extract_em_segments.subprocess, "run") as run:
             with self.assertRaises(SystemExit) as cm:
-                extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "bumps")
+                extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "full")
         run.assert_not_called()
         self.assertIn("--supply must be one of", str(cm.exception))
         self.assertFalse(os.path.exists(self.out))
@@ -1794,6 +1794,216 @@ class TestExtractErrors(unittest.TestCase):
             f.write("".join(f"line{i}\n" for i in range(20)))
         self.assertEqual(extract_em_segments._tail(p, 2), "line18\nline19")
         self.assertIn("was not written", extract_em_segments._tail(os.path.join(self.tmp.name, "none.txt")))
+
+
+def _psm(x=70.0, y=70.0, size=35.0, factor="3x"):
+    return (f"[INFO PSM-0073] Using bump pattern with x-pitch {x:.4f}um, y-pitch {y:.4f}um, and size {size:.4f}um with an "
+            f"reduction factor of {factor}.\n")
+
+
+class TestBumpExtraction(unittest.TestCase):
+    setUp = TestExtractErrors.setUp
+    _results = TestExtractErrors._results
+
+    def _run(self, pitch, size, supply="bumps", returncode=1, ir_text=""):
+        def fake_run(cmd, **kwargs):
+            for name in ("em.rpt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json"):
+                open(os.path.join(self.out, name), "w").close()
+            with open(os.path.join(self.out, "ir_report.txt"), "w") as f:
+                f.write(ir_text)
+            return subprocess.CompletedProcess(cmd, returncode, "", "")
+
+        with mock.patch.object(extract_em_segments.subprocess, "run", side_effect=fake_run):
+            extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, supply, pitch, size)
+
+    def _meta(self):
+        with open(os.path.join(self.out, "meta.json")) as f:
+            return json.load(f)
+
+    def test_settings_sit_after_pin_removal_and_voltage_and_before_the_analysis(self):
+        self._results(sdc=True)
+        with self.assertRaises(SystemExit):
+            self._run(40.0, 20.0)
+        with open(os.path.join(self.out, "run.tcl")) as f:
+            tcl = f.read()
+        settings = "set_pdnsim_source_settings -bump_dx 40 -bump_dy 40 -bump_size 20\n"
+        self.assertIn(settings, tcl)
+        self.assertLess(tcl.index("getBTerms"), tcl.index("set_pdnsim_net_voltage"))
+        self.assertLess(tcl.index("set_pdnsim_net_voltage"), tcl.index(settings))
+        self.assertLess(tcl.index(settings), tcl.index("analyze_power_grid"))
+        self.assertLess(tcl.index("analyze_power_grid"), tcl.index("write_pg_spice"))
+        self.assertNotIn("-source_type", tcl)
+
+    def test_other_supplies_get_no_settings_line(self):
+        self._results(sdc=True)
+        for supply in ("design", "nopin", "quad"):
+            with self.assertRaises(SystemExit):
+                self._run(None, None, supply)
+            with open(os.path.join(self.out, "run.tcl")) as f:
+                self.assertNotIn("set_pdnsim_source_settings", f.read())
+
+    def test_bad_bump_arguments_stop_before_docker(self):
+        self._results(sdc=True)
+        cases = (("bumps", None, None, "needs both"), ("bumps", 70.0, None, "needs both"), ("bumps", None, 35.0, "needs both"),
+                 ("bumps", 0.0, 35.0, "above 0"), ("bumps", 70.0, -1.0, "above 0"), ("nopin", 70.0, None, "only to --supply bumps"),
+                 ("design", None, 35.0, "only to --supply bumps"), ("quad", 70.0, 35.0, "only to --supply bumps"),
+                 ("bumps", 35.0, 17.5, "whole numbers"), ("bumps", 70.5, 35.0, "whole numbers"),
+                 ("bumps", float("inf"), 35.0, "whole numbers"))
+        for supply, pitch, size, words in cases:
+            with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+                with self.assertRaises(SystemExit) as cm:
+                    extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, supply, pitch, size)
+            run.assert_not_called()
+            self.assertIn(words, str(cm.exception))
+            self.assertFalse(os.path.exists(self.out))
+
+    def test_folder_names_carry_pitch_and_size(self):
+        names = [os.path.basename(extract_em_segments.default_out_dir("nangate45/ibex", "base", "VDD", 1.0, "bumps", p, s))
+                 for p, s in ((35.0, 17.5), (280.0, 140.0), (70.0, 20.0))]
+        self.assertEqual(names, ["nangate45_ibex_base_bumps35s17.5", "nangate45_ibex_base_bumps280s140", "nangate45_ibex_base_bumps70s20"])
+
+    def test_meta_records_the_bumps_and_zero_removed_pins_are_allowed(self):
+        self._results(sdc=True)
+        self._run(70.0, 35.0, returncode=0, ir_text="[em] removed 0 block pins of VDD\n" + _psm() + _psm())
+        meta = self._meta()
+        self.assertEqual((meta["supply"], meta["pins_removed"], meta["bump_pitch_um"], meta["bump_size_um"]), ("bumps", 0, 70.0, 35.0))
+        self.assertEqual(meta["bump_reported"]["lines"][1], {"x_pitch_um": 70.0, "y_pitch_um": 70.0, "size_um": 35.0, "reduction": "3x"})
+        self.assertTrue(meta["bump_reported"]["honoured"])
+        self.assertEqual(len(meta["supply_commands"]), 2)
+
+    def test_other_supplies_keep_their_meta_keys(self):
+        self._results(sdc=True)
+        self._run(None, None, "design", returncode=0)
+        self.assertFalse([k for k in self._meta() if k.startswith("bump")])
+
+    def test_unreported_bumps_fail_and_write_no_meta(self):
+        self._results(sdc=True)
+        with self.assertRaises(SystemExit) as cm:
+            self._run(70.0, 35.0, returncode=0, ir_text="[em] removed 1 block pins of VDD\n" + _psm() + _psm(140, 140, 70))
+        message = str(cm.exception)
+        self.assertIn("pitch 70 um, size 35 um", message)
+        self.assertIn("x-pitch 140.0 um", message)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "meta.json")))
+
+    def test_check_bump_lines_match_mismatch_missing_and_disagreeing(self):
+        check = extract_em_segments.check_bump_lines
+        self.assertTrue(check(_psm() + "other\n" + _psm(), 70, 35)["honoured"])
+        for text in (_psm(140, 70, 35), _psm(70, 140, 35), _psm(70, 70, 70), "nothing\n", _psm() + _psm(size=70),
+                     _psm() + "[WARNING PSM-0073] something else\n"):
+            self.assertFalse(check(text, 70, 35)["honoured"], text)
+        self.assertEqual(check("nothing\n", 70, 35)["lines"], [])
+        self.assertEqual([line["size_um"] for line in check(_psm() + _psm(size=70), 70, 35)["lines"]], [35.0, 70.0])
+        self.assertTrue(check(_psm(35, 35, 17.5) * 2, 35, 17.5)["honoured"])
+
+    def test_one_psm_line_is_not_enough(self):
+        self.assertFalse(extract_em_segments.check_bump_lines(_psm(), 70, 35)["honoured"])
+        self._results(sdc=True)
+        with self.assertRaises(SystemExit) as cm:
+            self._run(70.0, 35.0, returncode=0, ir_text="[em] removed 1 block pins of VDD\n" + _psm())
+        self.assertIn("at least two PSM-0073 lines", str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "meta.json")))
+
+    def _hold(self, **meta):
+        os.makedirs(self.out)
+        with open(os.path.join(self.out, "meta.json"), "w") as f:
+            json.dump(dict({"design": "nangate45/gcd", "tag": "base", "net": "VDD"}, **meta), f)
+
+    def test_the_guard_refuses_another_pitch_or_size(self):
+        self._results(sdc=True)
+        self._hold(supply="bumps", bump_pitch_um=70.0, bump_size_um=35.0)
+        for pitch, size in ((140.0, 35.0), (70.0, 17.0)):
+            with mock.patch.object(extract_em_segments.subprocess, "run") as run:
+                with self.assertRaises(SystemExit) as cm:
+                    extract_em_segments.run_design("nangate45/gcd", "base", "VDD", self.out, 1.0, "bumps", pitch, size)
+            run.assert_not_called()
+            self.assertIn("supply bumps 70/35 um", str(cm.exception))
+            self.assertIn(f"supply bumps {pitch:g}/{size:g} um", str(cm.exception))
+            self.assertEqual(os.listdir(self.out), ["meta.json"])
+
+    def test_the_same_bumps_and_old_meta_without_bump_keys_may_be_repeated(self):
+        self._results(sdc=True)
+        for held, supply, pitch, size in (({"supply": "bumps", "bump_pitch_um": 70.0, "bump_size_um": 35.0}, "bumps", 70.0, 35.0),
+                                          ({"supply": "nopin"}, "nopin", None, None)):
+            self._hold(**held)
+            with self.assertRaises(SystemExit) as cm:
+                self._run(pitch, size, supply)
+            self.assertIn("Extraction failed", str(cm.exception))
+            shutil.rmtree(self.out)
+
+
+class TestBumpSentence(unittest.TestCase):
+    SOURCES = {"total": 16, "by_layer": {"metal7": 16},
+               "points_um": [["metal7", x, 33.4] for x in (21.14, 29.14, 37.14, 45.14)] + [["metal7", 105.14, 168.4]]}
+
+    def _bumps(self, lines, removed=1):
+        r = _result({"metal7": {"total": 11, "nonzero": 11}}, name="nangate45/ibex", supply="bumps", pins_removed=removed,
+                    sources=self.SOURCES)
+        r["design"].update(bump_pitch_um=70.0, bump_size_um=35.0)
+        r["assumptions"]["bump_reported"] = extract_em_segments.check_bump_lines(lines, 70, 35)
+        return r
+
+    def test_reported_equal_to_requested(self):
+        self.assertEqual(em_ranking.supply_sentence(self._bumps(_psm() + _psm())), (
+            "What-if supply layout: the design's own VDD pin was removed (1 removed) and PDNSim was told to use bumps of 70 um pitch "
+            "and 35 um size; it reported 70/35 with a reduction factor of 3x. PDNSim kept only some bump sites (its 'reduction "
+            "factor of 3x'), so 2 bumps were used; 16 nodes on metal7 were supply points (counted from PDNSim's exported circuit). "
+            "This is a what-if, not a real pad or bump layout; it says nothing about which layout is right."))
+
+    def test_one_bump_is_singular_and_no_circuit_claims_no_count(self):
+        r = self._bumps(_psm() * 2)
+        r["assumptions"]["sources"] = dict(self.SOURCES, points_um=[["metal7", 1.0, 1.0]])
+        self.assertIn("so 1 bump was used;", em_ranking.supply_sentence(r))
+        r["assumptions"]["sources"] = None
+        self.assertNotIn("kept only some", em_ranking.supply_sentence(r))
+
+    def test_high_drop_warning_is_added_above_the_limit_for_any_supply(self):
+        self.assertIsNone(em_ranking.high_drop_warning(None))
+        self.assertIsNone(em_ranking.high_drop_warning(em_ranking.HIGH_DROP_PCT))
+        for supply in ("design", "nopin", "quad"):
+            design = synthetic_design()
+            design["meta"] = dict(design["meta"], supply=supply, pins_removed=1, vsrc_points_um=None)
+            design["ir_summary"] = {"worst_drop_v": 0.2, "drop_pct": 18.94, "max_current_a": 1e-3}
+            self.assertEqual(em_ranking.rank(design, np.zeros((64, 64)))["answers"][0], (
+                "Worst IR drop here is 18.94%: cells this far below supply would not run at the assumed power, and PDNSim's solve "
+                "keeps the loads fixed regardless, so the currents and the ranking in this run describe an unworkable supply, not a "
+                "design that could operate."))
+            design["ir_summary"]["drop_pct"] = 1.02
+            self.assertNotIn("unworkable", " ".join(em_ranking.rank(design, np.zeros((64, 64)))["answers"]))
+
+    def test_mismatch_says_so_and_cautions(self):
+        text = em_ranking.supply_sentence(self._bumps(_psm() + _psm(140, 140, 70)))
+        self.assertIn("it reported 70/35, 140/70, which is not what was requested", text)
+        self.assertIn("Treat this run with caution.", text)
+        self.assertNotIn("reduction factor", text)
+        self.assertTrue(text.endswith(em_ranking.WHAT_IF_END))
+
+    def test_no_line_says_so_and_cautions(self):
+        text = em_ranking.supply_sentence(self._bumps(""))
+        self.assertIn("it printed no bump pattern line", text)
+        self.assertIn("Treat this run with caution.", text)
+        self.assertTrue(text.endswith(em_ranking.WHAT_IF_END))
+
+    def test_a_design_without_the_pin_claims_no_removal(self):
+        text = em_ranking.supply_sentence(self._bumps(_psm(), removed=0))
+        self.assertIn("the design has no VDD pin, so none was removed, and PDNSim was told", text)
+        self.assertNotIn("0 removed", text)
+
+    def test_dependence_sentence_and_reviewer_notes_treat_bumps_as_a_what_if(self):
+        r = self._bumps(_psm())
+        self.assertIn("pin removed and bumps at 70 um pitch", em_ranking.supply_dependence_sentence(r))
+        self.assertIn("with the bumps what-if supply", em_ranking.pin_link_caveat(r))
+        self.assertIn("at default activity with the design's own supply", em_ranking.balance_note(r))
+
+    def test_rank_carries_the_bump_fields_only_for_bumps(self):
+        design = synthetic_design()
+        plain = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertNotIn("bump_pitch_um", plain["design"])
+        self.assertNotIn("bump_reported", plain["assumptions"])
+        design["meta"] = dict(design["meta"], supply="bumps", pins_removed=1, bump_pitch_um=70.0, bump_size_um=35.0,
+                              bump_reported=extract_em_segments.check_bump_lines(_psm(), 70, 35))
+        out = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertEqual((out["design"]["bump_pitch_um"], out["design"]["bump_size_um"]), (70.0, 35.0))
+        self.assertIn("it reported 70/35", " ".join(out["answers"]))
 
 
 class TestQuadPoints(unittest.TestCase):

@@ -13,12 +13,13 @@ Collect what the electromigration ranking needs for one routed design:
 From flow/ (needs Docker; reads results/ and platforms/ read-only):
   python3 util/ml/congestion/reliability/extract_em_segments.py --design nangate45/gcd
 
-Output goes to util/ml/congestion/experiments/em/<platform>_<design>_<tag>[_<NET>][_act<scale>][_nopin|_quad]/ (the net
+Output goes to util/ml/congestion/experiments/em/<platform>_<design>_<tag>[_<NET>][_act<scale>][_nopin|_quad|_bumps<P>s<S>]/ (the net
 suffix is left off for VDD, the scale suffix for 1, the supply suffix for the design's own supply). --net VSS analyses
 the ground grid; --activity-scale S multiplies the input switching activity of the power report by S (default 0.1,
 duty 0.5). --supply nopin removes the net's own block pins in memory before the analysis (PDNSim then uses its default
-bump pattern); --supply quad also gives PDNSim one supply point near each die quadrant centre. Both are what-if layouts;
-the database is never written back. --supply nopin is refused (and its files removed) when the design has no such pin,
+bump pattern); --supply quad also gives PDNSim one supply point near each die quadrant centre; --supply bumps also tells
+PDNSim the bump pitch and size (--bump-pitch, --bump-size, um) and fails unless PDNSim reports them back. All three are
+what-if layouts; the database is never written back. --supply nopin is refused (and its files removed) when the design has no such pin,
 since it would repeat the design's own run. A directory that holds a different run is never overwritten.
 Only nangate45 is set up: its technology file gives metal thickness.
 """
@@ -43,7 +44,7 @@ PLATFORMS = {
 }
 DEFAULT_ACTIVITY = 0.1
 DEFAULT_DUTY = 0.5
-SUPPLY_SUFFIX = {"design": "", "nopin": "_nopin", "quad": "_quad"}
+SUPPLY_SUFFIX = {"design": "", "nopin": "_nopin", "quad": "_quad", "bumps": "_bumps"}
 VSRC_SIZE_UM = 1.0  # a point snaps to the nearest top-layer node; this size window keeps it to one node
 OUTPUT_FILES = ("em.rpt", "ir_report.txt", "power_report.txt", "geometry.json", "geometry.log", "meta.json", "ranking.json", "report.html",
                 "run.tcl", "sources.txt", "vsrc.loc", "via_flow.csv", "solve.json", "solve.log")
@@ -106,23 +107,62 @@ def _tail(path: str, n: int = 8) -> str:
         return "".join(f.readlines()[-n:]).rstrip()
 
 
-def default_out_dir(design: str, tag: str, net: str, scale: float, supply: str = "design") -> str:
+def bump_line_matches(line: dict, pitch: float, size: float) -> bool:
+    wanted = (("x_pitch_um", pitch), ("y_pitch_um", pitch), ("size_um", size))
+    return all(line[key] is not None and abs(line[key] - value) <= 1e-4 for key, value in wanted)
+
+
+def check_bump_lines(ir_text: str, pitch: float, size: float) -> dict:
+    """Every PSM-0073 line of PDNSim's messages, and whether all of them report the requested bump pitch and size.
+
+    analyze_power_grid and write_pg_spice each print one, so fewer than two lines is not honoured."""
+    pattern = r"x-pitch\s+([0-9.]+)um,\s*y-pitch\s+([0-9.]+)um,\s*and size\s+([0-9.]+)um(?:.*reduction factor of\s+([0-9.]+x))?"
+    lines = []
+    for text in ir_text.splitlines():
+        if "PSM-0073]" not in text:
+            continue
+        m = re.search(pattern, text)
+        values = [float(v) for v in m.groups()[:3]] if m else [None] * 3
+        lines.append(dict(zip(("x_pitch_um", "y_pitch_um", "size_um"), values), reduction=(m.group(4) or "") if m else ""))
+    return {"lines": lines, "honoured": len(lines) >= 2 and all(bump_line_matches(line, pitch, size) for line in lines)}
+
+
+def _refuse_bump_args(supply: str, pitch, size) -> None:
+    if supply != "bumps":
+        if pitch is not None or size is not None:
+            raise SystemExit(f"--bump-pitch and --bump-size apply only to --supply bumps (supply is {supply})")
+        return
+    if pitch is None or size is None:
+        raise SystemExit("--supply bumps needs both --bump-pitch and --bump-size (um)")
+    if not (pitch > 0 and size > 0):
+        raise SystemExit(f"--bump-pitch and --bump-size must be above 0 (got {pitch:g} and {size:g})")
+    if not (float(pitch).is_integer() and float(size).is_integer()):
+        raise SystemExit(f"PDNSim takes whole numbers of um for --bump-pitch and --bump-size (got {pitch:g} and {size:g})")
+
+
+def default_out_dir(design: str, tag: str, net: str, scale: float, supply: str = "design", bump_pitch=None, bump_size=None) -> str:
     name = (design.replace("/", "_") + f"_{tag}" + ("" if net == "VDD" else f"_{net}") + ("" if scale == 1 else f"_act{scale:g}")
-            + SUPPLY_SUFFIX[supply])
+            + SUPPLY_SUFFIX[supply] + (f"{bump_pitch:g}s{bump_size:g}" if supply == "bumps" else ""))
     return os.path.join("util", "ml", "congestion", "experiments", "em", name)
 
 
-def _refuse_other_run(em_core, out_dir: str, design: str, tag: str, net: str, scale: float, supply: str) -> None:
+def _supply_words(supply: str, pitch, size) -> str:
+    return supply if pitch is None else f"{supply} {pitch:g}/{size:g} um"
+
+
+def _refuse_other_run(em_core, out_dir: str, design: str, tag: str, net: str, scale: float, supply: str, bump_pitch=None,
+                      bump_size=None) -> None:
     path = os.path.join(out_dir, "meta.json")
     if not os.path.exists(path):
         return
     old = em_core.read_json(path)
-    held = (old.get("design"), old.get("tag"), old.get("net", "VDD"), old.get("activity_scale", 1.0), old.get("supply", "design"))
-    if held != (design, tag, net, scale, supply):
+    held = (old.get("design"), old.get("tag"), old.get("net", "VDD"), old.get("activity_scale", 1.0), old.get("supply", "design"),
+            old.get("bump_pitch_um"), old.get("bump_size_um"))
+    if held != (design, tag, net, scale, supply, bump_pitch, bump_size):
         raise SystemExit(
-            f"{out_dir} holds {held[0]} {held[1]} net {held[2]} activity scale {held[3]:g} supply {held[4]}; this run is "
-            f"{design} {tag} net {net} activity scale {scale:g} supply {supply}. Give --out-dir for a new directory; "
-            "nothing was changed."
+            f"{out_dir} holds {held[0]} {held[1]} net {held[2]} activity scale {held[3]:g} supply {_supply_words(*held[4:])}; "
+            f"this run is {design} {tag} net {net} activity scale {scale:g} supply {_supply_words(supply, bump_pitch, bump_size)}. "
+            "Give --out-dir for a new directory; nothing was changed."
         )
 
 
@@ -132,7 +172,8 @@ def _clear_outputs(out_dir: str) -> None:
             os.remove(os.path.join(out_dir, name))
 
 
-def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: float = 1.0, supply: str = "design") -> None:
+def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: float = 1.0, supply: str = "design",
+               bump_pitch=None, bump_size=None) -> None:
     sys.path.insert(0, _HERE)
     import em_core  # not at the top: the geometry step runs inside OpenROAD
 
@@ -156,7 +197,8 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         raise SystemExit(f"No clock constraints at {os.path.join(results, '6_final.sdc')}; power would be wrong without them")
     if supply not in SUPPLY_SUFFIX:
         raise SystemExit(f"--supply must be one of {sorted(SUPPLY_SUFFIX)} (got {supply!r})")
-    _refuse_other_run(em_core, out_dir, design, tag, net, activity_scale, supply)
+    _refuse_bump_args(supply, bump_pitch, bump_size)
+    _refuse_other_run(em_core, out_dir, design, tag, net, activity_scale, supply, bump_pitch, bump_size)
     os.makedirs(out_dir, exist_ok=True)
     os.chmod(out_dir, 0o777)
     _clear_outputs(out_dir)
@@ -173,6 +215,8 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
             f'set net [[ord::get_db_block] findNet {net}]; set bts [$net getBTerms]; foreach bt $bts {{odb::dbBTerm_destroy $bt}}; '
             f'puts "\\[em\\] removed [llength $bts] block pins of {net}"'
         )
+    if supply == "bumps":
+        supply_commands.append(f"set_pdnsim_source_settings -bump_dx {bump_pitch:g} -bump_dy {bump_pitch:g} -bump_size {bump_size:g}")
     with open(os.path.join(out_dir, "run.tcl"), "w") as f:
         f.write(
             f"read_liberty /plat/{spec['lib']}\nread_db /design/6_final.odb\nread_spef /design/6_final.spef\n"
@@ -182,6 +226,7 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
             + (f"{supply_commands[0]}\n" if supply_commands else "")
             # PDNSim ignores a voltage set on the ground net (it reports 0 V either way), so none is written for it
             + (f"set_pdnsim_net_voltage -net {net} -voltage {net_voltage}\n" if net_voltage > 0 else "")
+            + "".join(f"{command}\n" for command in supply_commands[1:])
             + f"{analyze}\n{write_spice}\nexit\n"
         )
     # geometry reads the .odb from disk, so removing pins in memory leaves it unchanged
@@ -219,6 +264,17 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
             if not os.listdir(out_dir):
                 os.rmdir(out_dir)
             raise SystemExit(f"{design} has no {net} pin, so --supply nopin would repeat the design's own run; nothing was written. Use --supply design.")
+    bump_meta = {}
+    if supply == "bumps":
+        with open(os.path.join(out_dir, "ir_report.txt")) as f:
+            reported = check_bump_lines(f.read(), bump_pitch, bump_size)
+        if not reported["honoured"]:
+            shown = "; ".join(f"x-pitch {r['x_pitch_um']} um, y-pitch {r['y_pitch_um']} um, size {r['size_um']} um" for r in reported["lines"])
+            raise SystemExit(
+                f"PDNSim did not report the requested bumps (pitch {bump_pitch:g} um, size {bump_size:g} um) on at least two "
+                f"PSM-0073 lines; it reported {shown or 'no PSM-0073 line'}. No meta.json was written in {out_dir}."
+            )
+        bump_meta = {"bump_pitch_um": bump_pitch, "bump_size_um": bump_size, "bump_reported": reported}
     if supply == "quad":
         with open(os.path.join(out_dir, "vsrc.loc")) as f:
             vsrc_points = [[float(v) for v in line.split(",")[:2]] for line in f if line.strip()]
@@ -229,7 +285,7 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
                    "tech_lef": os.path.join("platforms", platform, spec["tech_lef"]),
                    "net_type": "power" if net_voltage > 0 else "ground", "net_voltage": net_voltage,
                    "supply_voltage": spec["voltage"], "activity_scale": activity_scale,
-                   "activity_command": activity_command, "solve": "pg_spice"}, f)
+                   "activity_command": activity_command, "solve": "pg_spice", **bump_meta}, f)
     print(f"[em] wrote {out_dir}")
 
 
@@ -241,7 +297,10 @@ def main():
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--activity-scale", type=float, default=1.0, help="multiply the input switching activity (default 1)")
     ap.add_argument("--supply", choices=sorted(SUPPLY_SUFFIX), default="design",
-                    help="design (the design's own supply), nopin (its pins removed) or quad (pins removed, four supply points)")
+                    help="design (the design's own supply), nopin (its pins removed), quad (pins removed, four supply points) or "
+                         "bumps (pins removed, given bump pitch and size)")
+    ap.add_argument("--bump-pitch", type=float, default=None, help="bump pitch in um (--supply bumps only)")
+    ap.add_argument("--bump-size", type=float, default=None, help="bump size in um (--supply bumps only)")
     ap.add_argument("--geometry", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--make-vsrc", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--geometry-json", help=argparse.SUPPRESS)
@@ -257,8 +316,10 @@ def main():
         return
     if not args.design:
         ap.error("give --design")
-    out_dir = args.out_dir or default_out_dir(args.design, args.tag, args.net, args.activity_scale, args.supply)
-    run_design(args.design, args.tag, args.net, out_dir, args.activity_scale, args.supply)
+    _refuse_bump_args(args.supply, args.bump_pitch, args.bump_size)
+    out_dir = args.out_dir or default_out_dir(args.design, args.tag, args.net, args.activity_scale, args.supply, args.bump_pitch,
+                                              args.bump_size)
+    run_design(args.design, args.tag, args.net, out_dir, args.activity_scale, args.supply, args.bump_pitch, args.bump_size)
 
 
 if __name__ == "__main__":

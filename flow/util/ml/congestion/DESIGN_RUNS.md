@@ -95,6 +95,74 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 (result) — Electromigration ranking, bump-pitch scan: it does not measure bump pitch
+
+**Plain conclusion: the scan cannot answer the question in the plan below.**
+Changing the pitch also changes how many bumps PDNSim keeps and where they
+land, so differences between rows reflect those particular layouts.
+
+Built through plan, build, independent review, one correction round (checked by
+tests and by me, not by a further independent reviewer). New option `--supply
+bumps --bump-pitch P --bump-size S`. Tests: `test_em_ranking.py` 197,
+`test_em_compare.py` 69, thermal 8 and 13.
+
+**Probes.** `set_pdnsim_source_settings` has `-bump_dx -bump_dy -bump_size
+-bump_interval -strap_track_pitch -external_resistance`, no offset option, and
+takes WHOLE NUMBERS ONLY. Settings are honoured by both analyze and the circuit
+export; a design's own pin overrides them. `-bump_interval 1` removes the
+thinning (ibex 140/70: 68 nodes in 4 bumps, 4.12% drop, instead of 18 in 1,
+18.94%).
+
+**Deviation from the plan.** The 35/17.5 runs failed on both designs (17.5 is
+not a whole number). As pre-registered, no substitute was run: three pitches
+per design, not four. The failed folders are kept; the extractor now refuses
+non-whole values before running.
+
+**Results** (VDD; all six runs pass via matching and the signed balance check;
+total power equals as designed; the 140/70 runs reproduce the pin-removed runs
+byte for byte; as-designed runs unchanged). Distance = die grid point to
+nearest supply node, mean / max, um.
+
+| Run | Bumps kept | Distance | Worst IR drop | Worst wire / via J (MA/cm^2) | Top 10 kept wires / vias |
+|---|---|---|---|---|---|
+| ibex as designed | own pin | 8 / 19 | 1.02% | 1.81 / 2.82 | - |
+| ibex 70/35 | 3 | 53 / 142 | 4.20% | 1.97 / 5.96 | 6 / 6 |
+| ibex 140/70 | 1, lower left | 87 / 214 | 18.94% | 5.19 / 9.78 | 4 / 1 |
+| ibex 280/140 | 1, die centre | 32 / 110 | 1.70% | 1.81 / 2.83 | 8 / 7 |
+| swerv as designed | own pin | 9 / 24 | 1.91% | 1.59 / 3.48 | - |
+| swerv 70/35 | 17 | 40 / 100 | 3.16% | 1.81 / 4.83 | 6 / 3 |
+| swerv 140/70 | 3 | 94 / 261 | 8.88% | 3.74 / 8.88 | 1 / 0 |
+| swerv 280/140 | 1, one quadrant | 148 / 390 | 44.26% | 8.16 / 15.29 | 0 / 0 |
+
+**What it does show** (reviewer's reading, checked against the files): within
+each design, mean distance from the die to the nearest supply node orders the
+runs the same way as worst IR drop. That is a statement about these eight
+layouts, not about pitch. Bump sites sit at pitch x (i + 1/2) and the printed
+"reduction factor of 3x" keeps a subset (the data fits (i+j) mod 3 = 0, an
+inference). Node counts scale with bump size, so they do not measure supply.
+Bump area over die area was not constant either (ibex 6-34%), so the planned
+reason for scaling size with pitch was wrong.
+
+**CORRECTION to the supply-layout sensitivity result (not edited).** Its
+"pin removed" layouts are the 140/70 rows above: on ibex a SINGLE bump in the
+lower-left corner, on swerv three. They are extreme layouts, and the large rank
+movement and 18.94% drop there should not be read as typical of "no pin". The
+four-quadrant results are separate and unaffected.
+
+**Worst IR drop above 10%** (a judgment-call threshold) now carries a warning
+that the design could not operate and that PDNSim keeps loads fixed: ibex
+nopin and 140/70 (18.94%), swerv quad (16.34%), swerv 280/140 (44.26%).
+
+**Limits.** One position per pitch; whole-number settings only; the balance
+check's worst per-via difference is 1.68% on swerv 280/140 (under the 5% gate);
+bump counts come from clustering supply nodes (reliable here because size is
+half the pitch); what-ifs only; not lifetimes, not signoff. The supply pages
+other than the scan table still call the nodes "supply points".
+
+**Next (none started).** A scan with `-bump_interval 1`, which would keep every
+bump site and isolate spacing much better (a few bumps still fall on or off the
+die by position); grid-to-pin links; current limits; Blech.
+
 ### 2026-12-02 — Electromigration ranking, bump-pitch scan: plan and acceptance checks (written before building)
 
 **Question.** How much does the ranking move as PDNSim's bump pitch changes,

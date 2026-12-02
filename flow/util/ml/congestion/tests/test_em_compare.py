@@ -542,6 +542,138 @@ class TestTieAwareReading(unittest.TestCase):
         self.assertEqual(info["distinct_j_top"], 2)
 
 
+def supply_run(order, name, supply, nodes, drop, total=None):
+    """A run on a 100 um die whose supply nodes are at the given (x, y) places."""
+    sources = {"total": total or len(nodes), "by_layer": {"metal7": total or len(nodes)}, "points_um": [["metal7", x, y] for x, y in nodes]}
+    run = ranked_run(order, name=name, supply=supply, sources=sources, ir={"drop_pct": drop, "worst_drop_v": drop / 100})
+    run["die_um"] = [0.0, 0.0, 100.0, 100.0]
+    return run
+
+
+def bump_run(order, pitch, total, name, nodes=((50.0, 50.0),), drop=1.0):
+    run = supply_run(order, name, "bumps", nodes, drop, total)
+    run.update(bump_pitch_um=pitch, bump_size_um=pitch / 2, bump_factor="3x")
+    return run
+
+
+class TestBumpScan(unittest.TestCase):
+    def setUp(self):
+        grid = [(x, y) for x in (10.0, 30.0, 50.0, 70.0, 90.0) for y in (10.0, 30.0, 50.0, 70.0, 90.0)]
+        self.ref = supply_run(ids(*range(1, 21)), "ref", "design", grid, 1.0)
+        self.fine = bump_run(ids(*range(1, 21)), 35.0, 40, "p35", [(25.0, 25.0), (75.0, 75.0), (25.0, 75.0)], 3.0)
+        self.mid = bump_run(ids(*range(6, 21), *range(1, 6)), 70.0, 16, "p70", [(50.0, 50.0), (52.0, 50.0)], 4.0)
+        self.coarse = bump_run(ids(*range(11, 21), *range(1, 11)), 140.0, 18, "p140", [(5.0, 5.0)], 18.0)
+        self.runs = [self.ref, self.coarse, self.fine, self.mid]
+
+    def test_rows_are_sorted_by_pitch_and_the_smallest_is_the_finest(self):
+        rows = em_compare.scan_rows(self.ref, self.runs)
+        self.assertEqual([(r["pitch_um"], r["size_um"]) for r in rows], [(35.0, 17.5), (70.0, 35.0), (140.0, 70.0)])
+        self.assertEqual([r["kept_vs_finest_wire"] for r in rows], ["—", 5, 0])
+        self.assertEqual([r["kept_vs_ref_wire"] for r in rows], [10, 5, 0])
+        self.assertEqual([r["sources_total"] for r in rows], [40, 16, 18])
+        self.assertEqual((rows[1]["worst_wire_id"], rows[1]["sources_by_layer"]), ("w6", {"metal7": 16}))
+        self.assertAlmostEqual(rows[0]["spearman_vs_ref_wire"], 1.0)
+        self.assertEqual((rows[0]["kept_vs_ref_via"], rows[0]["worst_via_id"], rows[0]["A2"]), (None, None, "pass"))
+
+    def test_fewer_than_two_comparable_bump_runs_give_no_scan(self):
+        self.assertEqual(em_compare.scan_rows(self.ref, [self.ref, self.fine]), [])
+        self.assertEqual(em_compare.scan_rows(self.ref, [self.ref, self.fine, dict(self.mid, geometry_key="other")]), [])
+
+    def _sentences(self):
+        return em_compare.scan_sentences(self.ref, self.runs, em_compare.scan_rows(self.ref, self.runs))
+
+    def test_nodes_closer_than_the_bump_size_in_both_directions_are_one_bump(self):
+        points = [["metal7", x, y] for x, y in ((10.0, 10.0), (44.0, 10.0), (27.0, 44.0), (80.0, 10.0), (10.0, 90.0))]
+        self.assertEqual(em_core.bump_centres(points, 35.0), [[10.0, 90.0], [27.0, 27.0], [80.0, 10.0]])
+        self.assertEqual(len(em_core.bump_centres(points, 17.0)), 5)
+        self.assertEqual(len(em_core.bump_centres([["metal7", 0.0, 0.0], ["metal7", 35.0, 0.0]], 35.0)), 2)
+        self.assertEqual(em_core.bump_centres([], 35.0), [])
+
+    def test_a_node_between_two_groups_joins_them(self):
+        points = [["metal7", x, 0.0] for x in (0.0, 60.0, 30.0)]
+        self.assertEqual(em_core.bump_centres(points, 35.0), [[30.0, 0.0]])
+
+    def test_distance_from_the_die_to_the_nearest_node(self):
+        out = em_core.supply_distance([0.0, 0.0, 10.0, 10.0], [["metal7", 0.0, 0.0]], n=2)
+        self.assertAlmostEqual(out["mean_um"], (0 + 10 + 10 + 200 ** 0.5) / 4)
+        self.assertAlmostEqual(out["max_um"], 200 ** 0.5)
+        corners = [["metal7", x, y] for x in (0.0, 10.0) for y in (0.0, 10.0)]
+        self.assertEqual(em_core.supply_distance([0.0, 0.0, 10.0, 10.0], corners, n=2), {"mean_um": 0.0, "max_um": 0.0})
+        self.assertIsNone(em_core.supply_distance([0.0, 0.0, 10.0, 10.0], []))
+
+    def test_rows_and_reference_carry_bumps_and_distances(self):
+        rows = em_compare.scan_rows(self.ref, self.runs)
+        self.assertEqual([r["bumps_kept"] for r in rows], [3, 1, 1])
+        self.assertEqual(rows[1]["bump_centres_um"], [[51.0, 50.0]])
+        self.assertTrue(rows[0]["dist_mean_um"] < rows[1]["dist_mean_um"] < rows[2]["dist_mean_um"] < rows[2]["dist_max_um"])
+        reference = em_compare.scan_reference(self.ref)
+        self.assertEqual((reference["bumps_kept"], reference["drop_pct"]), (None, 1.0))
+        self.assertLess(reference["dist_mean_um"], rows[0]["dist_mean_um"])
+        self.assertIsNone(em_compare.scan_reference(self.fine))
+
+    def test_layout_and_convergence_sentences(self):
+        sentences = self._sentences()
+        self.assertEqual(sentences[0], (
+            "Supply nodes are top-layer nodes under the bumps PDNSim kept, not bumps. PDNSim keeps only some bump sites (its "
+            "'reduction factor of 3x') at fixed positions, so changing the pitch also changes how many bumps there are and where "
+            "they sit (here 3, 1 and 1 bumps). Differences between rows reflect those particular layouts, chiefly how far the die "
+            "is from its nearest bump, and cannot be read as an effect of pitch."))
+        self.assertEqual(sentences[1], "Three pitches, one bump position pattern each, with bump count and position changing along "
+                                       "with pitch; this is not a convergence study.")
+        self.assertEqual(len(sentences), 2)
+
+    def test_distance_clause_is_left_out_when_distance_does_not_order_the_drop(self):
+        for run, drop in ((self.mid, 2.0), (self.ref, 3.5), (self.mid, 3.0)):
+            kept = run["ir_summary"]["drop_pct"]
+            run["ir_summary"]["drop_pct"] = drop
+            text = self._sentences()[0]
+            self.assertNotIn("chiefly", text)
+            self.assertIn("those particular layouts and cannot be read as an effect of pitch.", text)
+            run["ir_summary"]["drop_pct"] = kept
+        self.mid["ir_summary"] = None
+        self.assertNotIn("chiefly", self._sentences()[0])
+
+    def test_high_drop_runs_are_warned_on_the_comparison_page(self):
+        for run in self.runs:
+            run.update(a2_remedy="", top_layer="metal7", grid_rows={})
+        with mock.patch.object(em_compare, "load_run", side_effect=self.runs):
+            report = em_compare.build_compare(["ref", "p140", "p35", "p70"])
+        self.assertEqual(len(report["warnings"]), 1)
+        self.assertTrue(report["warnings"][0].startswith("p140: Worst IR drop here is 18.00%"))
+        self.assertIn("p140: Worst IR drop here is 18.00%", em_compare.build_html(report))
+
+    def test_tied_via_stacks_are_stated_beside_the_table(self):
+        for run in (self.ref, self.fine):
+            run["units"].update({f"v{i}": {"kind": "via", "j": float(3 - i // 4), "layer": "via1", "x": 0.0, "y": 0.0, "rank": i + 1}
+                                 for i in range(12)})
+        tie = self._sentences()[2]
+        self.assertIn("distinct J values among the 10 worst vias: 3 in the reference and 3 in the finest-pitch run", tie)
+        self.assertIn("cut falls inside a tie for vias in the reference and in the finest-pitch run, so read", tie)
+
+    def test_a_tie_in_any_scan_row_is_named(self):
+        self.coarse["units"].update({f"v{i}": {"kind": "via", "j": 1.0, "layer": "via1", "x": 0.0, "y": 0.0, "rank": i + 1}
+                                     for i in range(12)})
+        self.assertEqual(self._sentences()[2], "The top-10 cut falls inside a tie for vias in the 140/70 um run, so read the kept "
+                                               "counts with that in mind.")
+
+    def test_report_and_page_carry_the_scan_and_the_pitch_labels(self):
+        for run in self.runs:
+            run.update(a2_remedy="", top_layer="metal7", grid_rows={})
+        with mock.patch.object(em_compare, "load_run", side_effect=self.runs):
+            report = em_compare.build_compare(["ref", "p140", "p35", "p70"])
+        self.assertEqual([r["pitch_um"] for r in report["scan"]], [35.0, 70.0, 140.0])
+        page = em_compare.build_html(report)
+        self.assertIn("<h2>Bump-pitch scan</h2>", page)
+        self.assertIn("<td>bumps 35/17.5</td>", page)
+        self.assertIn("bumps at 70 um pitch and 35 um size", " ".join(s for p in report["pairs"] for s in p["supply_answer"]["sentences"]))
+
+    def test_no_scan_section_without_bump_runs(self):
+        with mock.patch.object(em_compare, "load_run", side_effect=[self.ref, ranked_run(ids(1, 2), supply="design", name="b")]):
+            report = em_compare.build_compare(["a", "b"])
+        self.assertNotIn("scan", report)
+        self.assertNotIn("Bump-pitch scan", em_compare.build_html(report))
+
+
 class TestSupplyFiles(unittest.TestCase):
     def test_load_run_reads_supply_ir_summary_sources_and_ranks(self):
         with tempfile.TemporaryDirectory() as tmp:

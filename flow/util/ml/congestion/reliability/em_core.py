@@ -349,6 +349,27 @@ def parse_sources(path: str, dbu: float):
     return {"total": len(points), "by_layer": by_layer, "points_um": points}
 
 
+def bump_centres(points_um: list, size_um: float) -> list:
+    """Centre (um) of each cluster of supply nodes, from the [layer, x, y] points of parse_sources."""
+    clusters = []
+    for _, x, y in points_um:
+        # a bump covers a square of the requested size: nodes under one bump differ by less than that in both x and y
+        near = [c for c in clusters if any(abs(x - cx) < size_um and abs(y - cy) < size_um for cx, cy in c)]
+        clusters = [c for c in clusters if c not in near] + [[(x, y)] + [p for c in near for p in c]]
+    boxes = ([(min(axis) + max(axis)) / 2 for axis in zip(*c)] for c in clusters)
+    return sorted(boxes)
+
+
+def supply_distance(die: list, points_um: list, n: int = 41):
+    """Mean and max distance (um) from an n x n grid over the die to the nearest supply node; None without nodes."""
+    if not points_um:
+        return None
+    gx, gy = np.meshgrid(np.linspace(die[0], die[2], n), np.linspace(die[1], die[3], n))
+    nodes = np.array([[x, y] for _, x, y in points_um])
+    nearest = np.hypot(gx.reshape(-1, 1) - nodes[:, 0], gy.reshape(-1, 1) - nodes[:, 1]).min(axis=1)
+    return {"mean_um": float(nearest.mean()), "max_um": float(nearest.max())}
+
+
 def _layer_index(name: str) -> int:
     m = re.search(r"(\d+)$", name)
     return int(m.group(1)) if m else -1
