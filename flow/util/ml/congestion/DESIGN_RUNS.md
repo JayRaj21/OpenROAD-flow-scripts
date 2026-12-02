@@ -95,6 +95,67 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration ranking, supply-layout sensitivity: plan and acceptance checks (written before building)
+
+Question: the ranking depends on where PDNSim injects current. Does the list of
+worst wires and vias survive a different supply layout? Pipeline: plan, build,
+independent review. VDD only (the code is net-generic, but VSS would double the
+runs without testing a new mechanism, and gcd's VSS grid differs from its VDD
+grid, which would mix layout and net effects). nangate45 only.
+
+**Scenarios (all what-ifs; none is claimed realistic).** `design`: the existing
+run. `nopin`: the net's own block pins are removed in memory inside the container
+(the database is never written back), so PDNSim falls back to its default bump
+pattern; ibex and swerv only (gcd has no pin). `quad`: pins removed plus explicit
+source points via `analyze_power_grid -vsrc`, one per die quadrant on the top
+layer, deliberately pad-limited; only if the probes show the file format is
+usable and that `-vsrc` replaces, not adds to, the bump sources. If it is not
+possible it is dropped and logged as such; a bump pitch/size setting
+(`set_pdnsim_source_settings`) is the fallback if the build has one.
+
+**Probes first.** P0: `help` of `set_pdnsim_source_settings` and `write_pg_spice`.
+P1: the `-vsrc` file format (documentation or strings in the image; the repo has
+no OpenROAD sources checked out). P2: whether `-vsrc` adds to or replaces the
+pin and bump sources (ibex, pin kept; then pin removed). P3 control: ibex, pin
+removed, `-source_type FULL` should give an em.rpt byte-identical to the
+as-designed run (shows removing the pin changes nothing else). P4: `write_pg_spice`
+does not change the numeric lines of ir_report.txt.
+
+**Reported (plain statistics, no pass/fail).** For each supply run against the
+as-designed run: current ratio (should be 1.000, same loads), worst IR drop and
+number of supply points per run, Spearman of J over common units, overlap of
+the worst 10%, worst unit same or changed with near-tie margin, and for the top
+10 wires and top 10 vias of the as-designed run, the rank each lands at in the
+other run. The wording "most stay / about half stay / most leave" (8 or more of
+10, 4 to 7, 3 or fewer) is a judgment call and printed as a reading aid only.
+Units ranked in one run only (for example metal7, which carries no current as
+designed but does under bumps) are listed and kept out of Spearman and overlap.
+The conclusion may say how far the top units move, never which layout is right.
+
+**Acceptance checks (a failure is reported, never adjusted).** R: a fresh
+`design` extraction into a scratch folder gives em.rpt and geometry.json
+byte-identical to the existing folders, with worst J unchanged (gcd w9 1.2986 /
+v26 2.4347, ibex w60 1.8081 / v242 2.8245, swerv w167 1.5851 / v186 3.4783). Per
+scenario: A1a at least 99% matched, 0 duplicates; A2 within 1% for every layer
+pair (it can fail for a real reason under pad-limited supply, since A2 sums
+absolute via currents; that is reported, not adjusted); total power equal to the
+as-designed run within 1e-6; geometry.json byte-identical. Source counts from the
+exported circuit: ibex design 240, swerv design 944, ibex nopin 18 on metal7 with
+PSM-0073 printed, quad about the number of points; a mismatch marks the scenario
+untrusted and out of the conclusions.
+
+**Deliberate changes to existing outputs.** The supply sentence now branches on
+the scenario first (the pin sentence must not appear for a run whose pin was
+removed); the "supply model dependence" limit no longer hard-codes the one-off
+1.0% to 18.9% figure but points to the comparison page; the reviewer-measured
+pin-link figures apply to the as-designed run only. So ranking.json and
+report.html of existing runs change in text; em.rpt, geometry.json and every
+unit's J must not.
+
+**Limits and non-goals.** What-if layouts only; no real pad data; not lifetimes,
+not signoff; no other platforms, no VSS scenarios, no grid-to-pin links, no Blech
+effect, no thermal ML code; old log entries are not edited.
+
 ### 2026-12-02 (result) — Electromigration ranking: ground network, input-activity comparison and swerv added; one earlier supply-model statement corrected
 
 Built through the plan, build, validate pipeline: one planning call, one
