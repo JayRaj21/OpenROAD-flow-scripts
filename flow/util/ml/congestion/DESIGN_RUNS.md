@@ -95,6 +95,35 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — sky130hd limit comparison: probe results and a revised plan (written before building)
+
+The first plan's P1 stopped the build: `write_pg_spice` fails with `map::at` on
+sky130hd gcd. Diagnostics (no code changed): it fails with or without setRC and
+succeeds only after the 203 instances with no liberty cell (tap and filler) are
+destroyed in memory; that PDNSim looks up a missing per-instance power entry is
+an inference. Via resistances are already in the database and none is zero (per
+cut: via 4.5, via2 3.37, via3 0.377, via4 0.0058 ohm); the via3 and via4 values
+look low to the builder (from memory, unchecked). Sourcing the repo's setRC.tcl
+raises met1 resistance 35% above the LEF sheet value; the ORFS Docker image
+carries a different copy. Wire resistances match the LEF without it. Two of
+four met4-met5 via rows are not matched (87.2% of via current matched): each
+row's lower end shares the via's x and its upper end shares the via's y. em.rpt
+has no cell-pin rows on this platform and loads are on li1.
+
+**Revised decisions (made by me; not yet independently reviewed).**
+(1) Currents, J and limit usage come from the UNMODIFIED design. A second
+OpenROAD run with the no-liberty instances destroyed in memory is used only to
+export the circuit for supply points and the balance check; the count removed is
+recorded and shown. If the two runs' via rows differ, the existing guards (load
+sum, per-via 5%, unknown direction) decide; nothing is loosened.
+(2) No setRC. (3) One fallback matching rule, only when the normal rule finds no
+via: a via of the same layer pair at (x of the lower end, y of the upper end),
+within the same tolerance; count reported; the 99% threshold is unchanged.
+(4) Layer order from the LEF where trailing digits are ambiguous (li1 / met1).
+(5) Report wording must not claim cell-pin rows or reviewer figures that do not
+exist here.
+All earlier acceptance checks stand.
+
 ### 2026-12-02 — Electromigration, sky130hd current-limit comparison: plan and acceptance checks (written before building)
 
 **Purpose.** For the first time, compare power-grid currents with published
