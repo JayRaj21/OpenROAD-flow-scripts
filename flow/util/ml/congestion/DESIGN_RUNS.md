@@ -95,6 +95,36 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — One thin entry script with a demo command: plan and acceptance checks (written before building)
+
+For a research result that is also a demo. New `research.py` with `list`,
+`thermal`, `irdrop`, `em` and `demo --design platform/design`; it only calls
+existing code, moves nothing, and existing commands keep working. Excluded:
+training, one-off experiments, the placement loop, congestion tools.
+
+**Demo page.** A "what this is not" box and three sections, each with its own
+status, sentences generated from data, and limits. Thermal: saved model, blur of
+the power estimate, the opt-in power model if present, with the family-test
+caveat. IR drop: no IR-drop checkpoint exists here, so PDNSim's map, a blur of
+CELL DENSITY and stored per-design scores, saying that no model clearly beats a
+blur. EM: the stored as-designed ranking and checks ("not computed" never shown
+as pass); sky130hd limits only with their conditions in the same block.
+
+**Write rules.** Only `experiments/demo/<platform>_<design>/` (with a marker
+file; an existing folder without it is refused; protected folders refused).
+Never runs scripts that overwrite existing results. Docker is opt-in, EM only,
+and only if the image is already present (no pull).
+
+**Acceptance.** Existing files under data, checkpoints, experiments (outside
+demo/), results and platforms unchanged; runs without network; nangate45/gcd
+shows all three sections in under a minute; a design with only EM data
+(simulated with an empty data folder), an unsupported platform and an unknown
+design give clear messages; no designs or checkpoints are changed.
+
+**Found by planning, noted:** `compare_thermal_report.py` without `--out`
+overwrites its stored page; `em_ranking.py` and the extractor rewrite the folder
+given to them; EM ranking needs the thermal label file.
+
 ### 2026-12-02 — README for the branch added
 
 `README.md` in this folder describes the tool families and their status, a demo
