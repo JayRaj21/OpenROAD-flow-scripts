@@ -64,9 +64,27 @@ Known broken, found while writing this file:
   `predict.py --model swin` imports the same missing module.
 - `pipeline/run_pipeline.py` stops at once. It takes `flow/util` to be `flow/`.
 
+## One-command demo
+
+`research.py` calls the existing tools; it does not replace them. From `flow/`:
+
+```bash
+python3 util/ml/congestion/research.py list                            # what exists for which design
+python3 util/ml/congestion/research.py demo --design nangate45/gcd     # one page: thermal, IR drop, EM
+python3 util/ml/congestion/research.py em --design sky130hd/gcd        # one section, printed (also thermal, irdrop)
+```
+
+The page is written to `experiments/demo/<platform>_<design>/index.html`, in a
+few seconds, from stored results. It writes nowhere else and refuses a folder it
+did not make. EM needs an existing ranking, or `--run-docker` to make one under
+the demo folder. IR drop shows no model prediction, because no IR-drop model file
+exists here: it shows PDNSim's map, a blur of where the cells are, and stored
+scores. Say with it: on `nangate45/gcd` and `sky130hd/gcd` a constant guess
+scores closer than either IR-drop network.
+
 ## Demo path
 
-All commands are run from `flow/`. They read stored results and write only report
+The longer path, report by report. All commands are run from `flow/`. They read stored results and write only report
 pages. They need the `data/`, `experiments/` and `checkpoints/` folders.
 
 ```bash
@@ -413,10 +431,9 @@ and "three bumps" wording.
 
 ## Open items and next steps
 
-Planned, **not done** (user's order after this README):
+Planned, **not done**:
 
-1. One thin entry script with a demo command. It does not exist yet.
-2. A review of the whole branch.
+1. A review of the whole branch.
 
 Other ideas from the log, none started:
 

@@ -95,6 +95,33 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 (result) — `research.py`: one entry script with a demo page
+
+Built, independently reviewed, one correction round (checked by tests, a
+screenshot and me, not by a further independent reviewer). New `research.py`
+(`list`, `thermal`, `irdrop`, `em`, `demo`) and `tests/test_research.py` (29);
+all 14 test files pass. The demo takes a few seconds, writes only under
+`experiments/demo/`, and leaves every existing file unchanged. Not tested with
+the network cut off (`unshare` not permitted here); the Docker timeout path
+that stops the container is tested with mocks only.
+
+**Review findings fixed.** All numbers were correct. Four presentation faults:
+the IR-drop blur picture was drawn at width 3 while the score was for width 1
+(it now reproduces the stored score exactly); stretched network scores were
+shown beside an unstretched constant guess without saying so (both are now
+given: nangate45/gcd U-Net 125.7 stretched, 56.7 not); the best-looking heat map
+came from a model trained on that design without saying so on the picture; and
+the sky130hd limit box led with "0 over" without its conditions. Also fixed: a
+Docker timeout could leave a container running; a mismatched EM folder was
+accepted.
+
+**Seen on the demo page** (nangate45/gcd): thermal error x1000 saved model 28.1,
+blur 12.0, power model 2.0 (trained on gcd); IR drop constant guess 46.6, blur
+74.8, FNO 88.7, U-Net 125.7. Across 30 designs with stretching, the networks
+beat the constant guess on only 5 and 6; without stretching, on 14 and 14.
+
+**Known rough edges.** The page is text-heavy, mostly caveats.
+
 ### 2026-12-02 — One thin entry script with a demo command: plan and acceptance checks (written before building)
 
 For a research result that is also a demo. New `research.py` with `list`,
