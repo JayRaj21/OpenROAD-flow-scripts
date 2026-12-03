@@ -3,7 +3,8 @@ Rank the power-grid (VDD) or ground-grid (VSS) wires and vias of a routed design
 
 Wires are ranked per grid rectangle (a rail or strap is a series line, so its weakest piece counts) and vias per
 via instance. Ranking is by Black's equation, relative to the first unit to fail in the same class, with a
-temperature / constant sensitivity table. No lifetimes in years, no allowed-current limits.
+temperature / constant sensitivity table. No lifetimes in years. The ranking uses no allowed-current limits; when the
+technology file gives DC average limits (sky130hd), a separate section compares each wire and via with them.
 
 From flow/, after extract_em_segments.py has filled the directory:
   python3 util/ml/congestion/reliability/em_ranking.py --dir util/ml/congestion/experiments/em/nangate45_gcd_base
@@ -39,12 +40,22 @@ VIA_AGREEMENT_LIMIT = 0.05
 KIND_NAME = {"wire": "wire", "via": "via"}
 KIND_PLURAL = {"wire": "wires", "via": "vias"}
 TIE_RELATIVE = 1e-9
+NEAR_LIMIT = 0.5
+VIA_BASIS = "per cut, assuming the cuts in an array share the current equally"
+CUT_SIZE_TOLERANCE = 0.01
+DERATE_TEMPERATURES_C = (105, 125)
 HIGH_DROP_PCT = 10  # a judgment call for when the supply is unworkable, not a physical or library limit
 REVIEWED = {"nangate45/gcd", "nangate45/ibex"}
 PIN_LINK_CAVEAT = (
     "the grid-to-cell-pin links are not in em.rpt, and an independent netlist solve found the largest of them carries "
-    "about as much current as the largest metal1 wire piece (reviewer's one-off check: 111% on gcd, 99.9% on ibex), so "
+    "about as much current as the largest {layer} wire piece (reviewer's one-off check: 111% on gcd, 99.9% on ibex), so "
     "cell-pin metal may be as stressed as the headline wire piece and is not ranked."
+)
+GRID_LINKS_NOTE = ("em.rpt does not list the links from the grid to the cells, so they are not checked and metal inside cells is not "
+                   "ranked.")
+OTHER_BALANCE_NOTE = (
+    "em.rpt omits the links through which every load current {load} the grid, so current balance cannot be checked from em.rpt "
+    "alone. No independent check of PDNSim's circuit was made for this platform."
 )
 A2_NOT_COMPUTED = ("this folder was extracted before the circuit solve was added; re-run extract_em_segments.py with the same "
                    "options.")
@@ -57,6 +68,86 @@ BALANCE_NOTE = (
     "every node (reviewer's one-off check on nangate45/gcd and nangate45/ibex; of this, the tool itself repeats only the "
     "comparison of via currents, in check A2, when A2 is computed)."
 )
+
+
+def _pin_layer(result):
+    return result.get("_pin_layer", em_core.PIN_LAYER)
+
+
+def _other_platform(result):
+    """True away from nangate45, where the reviewer's one-off checks and its pin-link wording do not apply."""
+    return _pin_layer(result) != em_core.PIN_LAYER
+
+
+def _no_pin_rows(result):
+    return _other_platform(result) and result["pin_stats"]["count"] == 0
+
+
+def _stub_note(result):
+    stub = result.get("_stub_liberty")
+    if not stub or not stub["instances"]:
+        return None
+    return ("Cells with no power data were given zero power for the circuit export "
+            f"({stub['instances']} instances of {', '.join(stub['masters'])}). That currents and reports are unchanged by this was "
+            "checked during development (byte comparison with a plain run on five sky130hd designs), not by this run.")
+
+
+# one-off findings by a reviewer, true only of these designs' default runs
+REVIEWER_VIA_RERUN = {"sky130hd/gcd", "sky130hd/aes"}
+REVIEWER_NEGATIVE_LOADS = {"sky130hd/aes"}
+
+
+def _default_run_of(result, names):
+    d = result["design"]
+    return d.get("name") in names and d.get("net", "VDD") == "VDD" and _scale(result) == 1 and _supply(result) == "design"
+
+
+def _via_resistance_note(result):
+    if not _other_platform(result):
+        return None
+    parts = ["No setRC file was sourced."]
+    match = result.get("_setrc_match")
+    if match is not None:
+        parts.append(f"The design database's via resistances {'equal' if match else 'differ from'} those in the platform's setRC.tcl.")
+    found = result.get("_via_resistance")
+    if found:
+        values = ", ".join(f"{pair} {low:.4g}" + ("" if f"{low:.4g}" == f"{high:.4g}" else f" to {high:.4g}") + " ohm"
+                           for pair, (low, high) in sorted(found.items()))
+        parts.append(f"Per cut, from {result['_via_resistance_source']}: {values}.")
+    else:
+        parts.append("Per-cut via resistances are not available in this folder.")
+    if str(result["design"].get("name")).startswith("sky130hd/"):
+        parts.append("The via3 (met3-met4) and via4 (met4-met5) values look low to us and were not verified.")
+    if _default_run_of(result, REVIEWER_VIA_RERUN):
+        parts.append("A reviewer's one-off rerun with higher via3/via4 resistance (3.41 and 0.38 ohm, values recalled and not "
+                     "sourced) lowered the largest usage (59.4% to 56.9% on gcd, 74.9% to 67.5% on aes).")
+    return " ".join(parts)
+
+
+def _no_solve_text(result):
+    """A2's detail when extraction recorded that there is no circuit solve; never a verdict."""
+    signs = result.get("_load_signs") or {}
+    if signs.get("negative") and signs.get("positive"):
+        total = signs["positive"] + signs["negative"] + signs.get("zero", 0)
+        text = ("Not computed: the circuit has a few loads with negative current as well as positive, so the solve that gives current "
+                f"directions refuses it (the guard is unchanged). {signs['negative']} of {total} loads are negative.")
+        if _default_run_of(result, REVIEWER_NEGATIVE_LOADS):
+            text += (" A reviewer traced these to antenna-diode cells whose internal power in the platform library is negative "
+                     "(cause not checked on other designs).")
+    else:
+        text = ("Not computed: the circuit export, or the solve that gives current directions, failed for this run; the reason is "
+                "recorded in meta.json.")
+    return f"{text} {_unsigned_text(result)}"
+
+
+def _unsigned_text(result):
+    total, current = result["design"]["total_current_a"], _words(result)["current"]
+    pairs = result["conservation"]
+    if pairs and all(abs(c["ratio"] - 1) <= CONSERVATION_TOLERANCE for c in pairs):
+        return (f"For information only: via currents added without sign equal the {current} ({total:.4g} A) for each layer pair. "
+                "This is what balance would give if no via carried current backwards, but without directions that is not shown.")
+    values = ", ".join(f"{c['pair']} {c['ratio']:.4f}" for c in pairs) or "no via rows found"
+    return f"For information only: via currents added without sign, over the {current}: {values}."
 
 
 def _net_type(result):
@@ -93,10 +184,15 @@ def _not_checked(result):
 
 
 def pin_link_caveat(result):
-    return PIN_LINK_CAVEAT + ("" if _reviewed(result) else _not_checked(result))
+    if _other_platform(result):
+        return GRID_LINKS_NOTE
+    return PIN_LINK_CAVEAT.format(layer=_pin_layer(result)) + ("" if _reviewed(result) else _not_checked(result))
 
 
 def balance_note(result, a2_computed=False):
+    if _other_platform(result):
+        tail = " For this run, A2 reports the tool's own via comparison." if a2_computed else ""
+        return OTHER_BALANCE_NOTE.format(load=_words(result)["load"]) + tail
     note = BALANCE_NOTE.format(load=_words(result)["load"])
     if _reviewed(result):
         return note
@@ -128,7 +224,7 @@ def a2_caution(result, check):
 
 
 def _ground_total_note(result):
-    return " (VDD's total current, power / 1.1 V)" if _net_type(result) == "ground" else ""
+    return f" (VDD's total current, power / {result.get('_supply_voltage') or 1.1:g} V)" if _net_type(result) == "ground" else ""
 
 
 def _a2_pair_text(result, p, why_not_judged):
@@ -153,6 +249,8 @@ def _agreement_text(agreement):
 
 def _solve_unusable(result):
     """Why the folder's circuit solve cannot be used to judge this run, or None."""
+    if result.get("_solve_failure"):
+        return _no_solve_text(result)
     meta = result.get("_solve_meta")
     if meta is None:
         return A2_NOT_COMPUTED
@@ -324,6 +422,137 @@ def supply_pins(geometry, top):
     return {"pins": pins, "n_top_wires": len(wires), "n_top_wires_overlapped": sum(any(_overlaps(w, s) for s in shapes) for w in wires)}
 
 
+def _piece_usage(design, limits, seg):
+    """(limit layer, number of cuts, usage) of one wire piece or via, or the reason it has no comparable limit."""
+    if seg["kind"] == "wire":
+        layer, n_cuts = seg["layer"], None
+        limit = limits["wire_ma_per_um"].get(layer)
+        if limit is None:
+            return f"the technology file gives no current limit for {layer}"
+        allowed_ma = seg["width_um"] * limit
+    else:
+        via = design["geometry"]["vias"][int(seg["unit"][1:])]
+        metals = sorted(via["metals"], key=design["layer_order"].__getitem__)
+        layer, n_cuts = limits["cut_between"].get(tuple(metals)), via["n_cuts"]
+        limit = limits["via_ma_per_cut"].get(layer)
+        if limit is None:
+            return f"the technology file gives no current limit for the cuts between {' and '.join(metals)}"
+        area, minimum = via["cut_area_um2"] / n_cuts, limits["cut_width_um"][layer] ** 2
+        if abs(area / minimum - 1) > CUT_SIZE_TOLERANCE:
+            return f"a {layer} cut of {area:.4g} um² is not the minimum size ({minimum:.4g} um²) the per-cut limit is for"
+        allowed_ma = n_cuts * limit
+    # rounded so that a current exactly at the limit is not counted as over it through floating-point error
+    return layer, n_cuts, round(seg["current_a"] * 1000 / allowed_ma, 9)
+
+
+def _supply_covers_top(design, top):
+    """Whether the net's own pins make every node of the top layer a supply point (and that layer so carries no current)."""
+    grid = design["grid_rows"].get(top)
+    pins = supply_pins(design["geometry"], top)
+    return (design["bump"] is None and design["meta"].get("supply", "design") == "design" and grid is not None
+            and grid["total"] > 0 and grid["nonzero"] == 0 and pins["n_top_wires"] > 0
+            and pins["n_top_wires_overlapped"] == pins["n_top_wires"])
+
+
+def _not_compared(design, limits, per_layer):
+    """Metal and cut layers of the technology file with nothing compared, and why."""
+    compared = {(p["kind"], p["layer"]) for p in per_layer}
+    top = max(design["grid_rows"], key=_layer_number, default=None)
+    out = []
+    for layer in sorted({metal for pair in limits["cut_between"] for metal in pair}, key=design["layer_order"].__getitem__):
+        if ("wire", layer) in compared:
+            continue
+        grid = design["grid_rows"].get(layer)
+        supply = layer == top and _supply_covers_top(design, top)
+        if supply:
+            reason = "no current along it, because every node on it is a supply point"
+        elif layer not in limits["wire_ma_per_um"]:
+            reason = "the technology file gives no limit for it"
+        elif grid and grid["total"] and not grid["nonzero"]:
+            reason = "no current along it in em.rpt"
+        else:
+            reason = "no grid wire on it was compared"
+        out.append({"layer": layer, "kind": "wire", "reason": reason, "supply_points": supply})
+    for layer in limits["cut_between"].values():
+        if ("via", layer) not in compared:
+            out.append({"layer": layer, "kind": "via", "reason": "no via of this cut layer was compared", "supply_points": False})
+    return out
+
+
+def _per_array(limits, units):
+    """Vias if the per-via value were the limit of a whole via instance instead of each cut; None without compared vias."""
+    usage = [(round(u["current_a"] * 1000 / limits["via_ma_per_cut"][u["layer"]], 9), u["id"]) for u in units if u["kind"] == "via"]
+    if not usage:
+        return None
+    worst, unit = max(usage, key=lambda p: p[0])
+    return {"n_over": sum(value > 1 for value, _ in usage), "max_usage": worst, "worst_id": unit}
+
+
+def _derate_factor(t_c, limit_t_c, ea_ev, n):
+    """Black's equation at equal lifetime: the allowed current density at t_c over that at limit_t_c (below 1 when hotter)."""
+    return math.exp(ea_ev / (n * em_core.BOLTZMANN_EV) * (1 / (t_c + em_core.KELVIN) - 1 / (limit_t_c + em_core.KELVIN)))
+
+
+def _derated(limit_t_c, units):
+    """The largest usage at hotter temperatures with the limit derated; an estimate, not part of the technology file."""
+    if not units:
+        return []
+    out = []
+    for t_c in DERATE_TEMPERATURES_C:
+        usage = [units[0]["usage"] / _derate_factor(t_c, limit_t_c, ea, n) for ea in EA_LIST for n in N_LIST]
+        out.append({"t_c": t_c, "lowest": min(usage), "highest": max(usage), "n_over": sum(u > 1 for u in usage),
+                    "n_combinations": len(usage)})
+    return out
+
+
+def limit_usage(design):
+    """Current over the technology file's DC average limit for every ranked wire and via, or None without limits."""
+    limits = design.get("limits")
+    if not limits:
+        return None
+    units, undefined = {}, {}
+    for kind in ("wire", "via"):
+        data = _class_data(design, kind)
+        if data is None:
+            continue
+        j_rank = {u["id"]: u["rank"] for u in _unit_rows(design, kind, data)[0]}
+        for seg in data["segs"]:
+            found = _piece_usage(design, limits, seg)
+            if isinstance(found, str):
+                undefined[seg["unit"]] = found
+                continue
+            layer, n_cuts, usage = found
+            if seg["unit"] not in units or usage > units[seg["unit"]]["usage"]:
+                units[seg["unit"]] = {
+                    "id": seg["unit"], "kind": kind, "layer": layer, "usage": usage, "current_a": seg["current_a"],
+                    "width_um": seg["width_um"], "n_cuts": n_cuts, "j_ma_cm2": seg["j_ma_cm2"], "j_rank": j_rank[seg["unit"]],
+                    "offset_match": seg.get("offset_match", False),
+                }
+    ordered = sorted(units.values(), key=lambda u: -u["usage"])
+    per_layer = []
+    for kind, table, unit_name in (("wire", limits["wire_ma_per_um"], "mA/um"), ("via", limits["via_ma_per_cut"], "mA per cut")):
+        for layer, limit in table.items():
+            chosen = [u for u in ordered if u["kind"] == kind and u["layer"] == layer]
+            if not chosen:
+                continue
+            per_layer.append({
+                "layer": layer, "kind": kind, "limit": limit, "unit": unit_name, "n_units": len(chosen),
+                "max_usage": chosen[0]["usage"], "n_over": sum(u["usage"] > 1 for u in chosen),
+                "n_near": sum(NEAR_LIMIT <= u["usage"] <= 1 for u in chosen), "worst_id": chosen[0]["id"],
+            })
+    metals = dict.fromkeys(metal for pair in limits["cut_between"] for metal in pair)
+    return {
+        "source": design["meta"]["tech_lef"], "temperature_c": limits["temperature_c"], "near_fraction": NEAR_LIMIT,
+        "via_basis": VIA_BASIS, "per_layer": per_layer, "top": ordered[:TOP_N],
+        "undefined": [{"id": unit, "reason": reason} for unit, reason in undefined.items()],
+        "no_limit_layers": [metal for metal in metals if metal not in limits["wire_ma_per_um"]],
+        "not_compared": _not_compared(design, limits, per_layer),
+        "per_array": _per_array(limits, ordered),
+        "derated": _derated(limits["temperature_c"], ordered),
+        "library_temperature_c": design.get("library_temperature_c"),
+    }
+
+
 def rank(design, pattern, t_base=105, flat=False):
     classes, units, scenarios = {}, [], []
     for kind in ("wire", "via"):
@@ -372,8 +601,17 @@ def rank(design, pattern, t_base=105, flat=False):
         "grid_rows": design["grid_rows"],
         "layers": _layer_summary(design),
         "max_wire_pin_layer_a": max(
-            (s["current_a"] for s in design["segments"] if s["kind"] == "wire" and s["layer"] == em_core.PIN_LAYER), default=0.0
+            (s["current_a"] for s in design["segments"]
+             if s["kind"] == "wire" and s["layer"] == design.get("pin_layer", em_core.PIN_LAYER)), default=0.0
         ),
+        "_pin_layer": design.get("pin_layer", em_core.PIN_LAYER),
+        "_supply_voltage": ir.get("supply_voltage"),
+        "_stub_liberty": ir.get("stub_liberty"),
+        "_solve_failure": ir.get("solve_failure"),
+        "_via_resistance": design.get("via_resistance"),
+        "_via_resistance_source": design.get("via_resistance_source"),
+        "_setrc_match": design.get("setrc_match"),
+        "_load_signs": ir.get("load_signs"),
         "classes": list(classes),
         "units": units,
         "scenarios": scenarios,
@@ -389,6 +627,9 @@ def rank(design, pattern, t_base=105, flat=False):
         if "bump_interval" in ir:
             result["design"]["bump_interval"] = ir["bump_interval"]
             result["assumptions"]["bump_sites"] = design.get("bump_sites")
+    usage = limit_usage(design)
+    if usage is not None:
+        result["limits"] = usage
     result["checks"] = build_checks(result)
     result["answers"] = build_answers(result)
     return result
@@ -396,6 +637,8 @@ def rank(design, pattern, t_base=105, flat=False):
 
 def _pin_ratio(result):
     """Largest pin link over the largest ranked wire piece, both on the pin layer; None without such a piece."""
+    if _no_pin_rows(result):
+        return None
     wire = result["max_wire_pin_layer_a"]
     return result["pin_stats"]["max_pin_layer_a"] / wire if wire > 0 else None
 
@@ -404,7 +647,7 @@ def build_checks(result):
     vm, ps, d = result["via_match"], result["pin_stats"], result["design"]
     w = _words(result)
     ratio = _pin_ratio(result)
-    layer = em_core.PIN_LAYER
+    layer = _pin_layer(result)
     n_rows = d["n_nonzero_rows"]
     matched = (n_rows - ps["count"] - d["n_unmatched_rows"]) / n_rows if n_rows else 1.0
     pin_share = ps["count"] / n_rows if n_rows else 0.0
@@ -436,6 +679,15 @@ def build_checks(result):
             f"after the data showed pin links are about {pin_share * 100:.0f}% of rows.",
         },
     ]
+    if vm.get("offset_rows") is not None:
+        checks[0]["detail"] += (f" {vm['offset_rows']} via rows had no via near either end and were matched at the lower end's x and "
+                                "the upper end's y.")
+    if _no_pin_rows(result):
+        checks[1].update(title="Pin links against the busiest wire piece", status="not computed", detail=GRID_LINKS_NOTE)
+        checks[2]["detail"] = "em.rpt lists no cell-pin rows for this run, so none are excluded."
+    if _other_platform(result):
+        checks[3].update(title="Share of current-carrying rows matched to a wire or via (reported only)",
+                         detail=f"{matched * 100:.1f}%.")
     a2 = _a2_check(result)
     checks += [a2, _a2u_check(result, a2)]
     checks.append(
@@ -632,6 +884,11 @@ def _pin_supply_text(result, top, dead):
             f"{sp['n_top_wires_overlapped']} of the {sp['n_top_wires']} {top} wire rectangles overlap one of them, so which "
             f"{top} nodes are supply points is not identified from the files.{below}"
         )
+    if _other_platform(result) and on_top and not dead:
+        names = ", ".join(p["name"] for p in on_top)
+        n = sum(p["n_top_shapes"] for p in on_top)
+        unknown = "" if result["assumptions"].get("sources") else " Which nodes are its supply points is not identified from the files."
+        return f"PDNSim reported no bump pattern. The design's own {names} pin has {n} shapes on {top}.{unknown}"
     text = "PDNSim reported no bump pattern, and which nodes are its supply points is not identified from the files."
     if sp["pins"]:
         text += f" The design's own {net} pin has no shapes on {top}."
@@ -709,7 +966,7 @@ def build_answers(result):
     out = []
     ww, vv = _best(result, "wire"), _best(result, "via")
     ratio = _pin_ratio(result)
-    layer = em_core.PIN_LAYER
+    layer = _pin_layer(result)
     w = _words(result)
     ir = result["assumptions"].get("ir_summary")
     warning = high_drop_warning(ir["drop_pct"] if ir else None)
@@ -742,6 +999,7 @@ def build_answers(result):
         )
     ps = result["pin_stats"]
     out.append(
+        GRID_LINKS_NOTE if _no_pin_rows(result) else
         f"{ps['count']} short links inside cell {w['pin']} metal ({result['pin_count_share'] * 100:.1f}% of current-carrying rows) "
         f"are left out of the ranking; the largest carries {ps['max_a']:.4g} A. This counts em.rpt rows only: {pin_link_caveat(result)}"
     )
@@ -753,6 +1011,8 @@ def build_answers(result):
     for c in result["checks"]:
         if c["id"] == "A2" and c["passed"] is False:
             out.append(a2_caution(result, c))
+        elif c["id"] == "A2" and c["passed"] is None and result.get("_solve_failure"):
+            out.append(f"Check A2 (signed via current through each layer pair equals the {w['current']}). {c['detail']}")
         elif c["id"] == "A2" and c["passed"] is None:
             out.append(f"Check A2 (signed via current through each layer pair equals the {w['current']}) was not computed: {c['detail']}")
         elif c["id"] == "A1a" and not c["passed"]:
@@ -890,6 +1150,163 @@ GLOSSARY = [
 ]
 
 
+def _usage_name(u):
+    return f"{u['layer']} {KIND_NAME[u['kind']]} {u['id']}"
+
+
+def limit_headline(result):
+    """The largest usage with the reading it depends on, what is over, and what was left out."""
+    lim = result["limits"]
+    n_units = sum(p["n_units"] for p in lim["per_layer"])
+    n_over = sum(p["n_over"] for p in lim["per_layer"])
+    if not n_units:
+        text = "No wire or via could be compared with a limit."
+    else:
+        worst = lim["top"][0]
+        text = (f"Under PDNSim's supply model, reading via limits per cut, at the limit temperature of {lim['temperature_c']:g} °C, "
+                f"the largest usage is {worst['usage'] * 100:.3g}% ({_usage_name(worst)}).")
+        if worst["offset_match"]:
+            text += " This via was matched by the offset rule: neither end of its em.rpt row is at the via."
+        if n_over:
+            text += f" {n_over} of {n_units} compared grid wires and vias exceed their limit under these assumptions."
+        else:
+            text += (" No grid wire or via listed in em.rpt exceeds its limit under these assumptions. This does not show the design "
+                     "is safe: pin links, cell metal, real activity, AC/RMS limits and other temperatures are not checked.")
+    if lim["undefined"]:
+        text += f" {len(lim['undefined'])} wires or vias have no comparable limit and are listed below."
+    unmatched = result["design"]["n_unmatched_rows"] + result["via_match"]["duplicate_rows"]
+    if unmatched:
+        text += f" {unmatched} rows of em.rpt matched no wire or via of their own and are not compared."
+    failed = [c["id"] for c in result["checks"] if c["id"] in ("A1a", "A2") and c["passed"] is False]
+    if failed:
+        text += f" Check {' and '.join(failed)} did not pass (see Checks), so treat these figures with caution."
+    return text
+
+
+def _percent(usage):
+    return f"{usage * 100:.0f}%" if usage >= 1 else f"{usage * 100:.3g}%"
+
+
+def _temperature_condition(result):
+    lim = result["limits"]
+    library = lim["library_temperature_c"]
+    power = ("the temperature of the cell library is not identified from this folder" if library is None
+             else f"power comes from the cell library at {library:g} °C")
+    text = (f"the temperature is higher: the limits hold at Tj = {lim['temperature_c']:g} °C and no derating is applied to the table; "
+            f"{power}, and this report's own ranking assumes {result['assumptions']['t_base_c']:g} °C and above.")
+    if not lim["derated"]:
+        return text
+    shown = "; ".join(
+        f"at {d['t_c']:g} °C the largest usage would be {_percent(d['lowest'])} to {_percent(d['highest'])}, with something over "
+        f"the limit in {d['n_over']} of {d['n_combinations']} combinations" for d in lim["derated"]
+    )
+    return (f"{text} ESTIMATE, not part of the technology file: scaling the limit by Black's equation (Ea {min(EA_LIST):g} to "
+            f"{max(EA_LIST):g} eV, n {min(N_LIST)} to {max(N_LIST)}), {shown}.")
+
+
+def _array_condition(result):
+    array = result["limits"]["per_array"]
+    over = "no via would be" if not array["n_over"] else f"{array['n_over']} {'via' if array['n_over'] == 1 else 'vias'} would be"
+    return ("the via value is meant for a whole via array rather than each cut: it is read per cut here because the technology "
+            f"file's comment says 'mA per via'; applied to each whole via instance instead, {over} over the limit and the worst would be at "
+            f"{array['max_usage'] * 100:.3g}% ({array['worst_id']}).")
+
+
+def _supply_condition(result):
+    covered = [n["layer"] for n in result["limits"]["not_compared"] if n["supply_points"]]
+    if not covered:
+        return "the supply is not as PDNSim models it: another supply layout would change which wires and vias carry the current."
+    layer = covered[0]
+    return (f"the supply is not as PDNSim models it: {layer} carries no current because every node on it is a supply point, so {layer} "
+            "is not compared, and neither is how current reaches it; each via current reflects only the load below that via.")
+
+
+def _activity_condition(result):
+    largest = result["limits"]["top"][0]["usage"]
+    need = ("the worst unit is already over its limit" if largest > 1
+            else f"current would need to rise {1 / largest:.3g} times for the worst unit to exceed its limit")
+    return f"activity is higher: loads use {_activity_text(result)}, not simulated activity; {need}."
+
+
+def limit_conditions(result):
+    """What the headline figure depends on, each worked out from this run's data."""
+    if not result["limits"]["top"]:
+        return []
+    array = [_array_condition(result)] if result["limits"]["per_array"] else []
+    return [_temperature_condition(result), *array, _supply_condition(result), _activity_condition(result)]
+
+
+def _limit_notes(result):
+    lim = result["limits"]
+    notes = [
+        f"The limits are DC averages at {lim['temperature_c']:g} °C only, read from {lim['source']}.",
+        "This is not signoff and gives no lifetime.",
+        "Links from the grid to the cells and metal inside cells are not checked."
+        + (" em.rpt does not list those links." if _no_pin_rows(result) else ""),
+        f"Vias are compared {lim['via_basis']}; in a real array the edge cuts carry more.",
+    ]
+    notes += [f"{layer} has no limit in the technology file." for layer in lim["no_limit_layers"]]
+    notes.append("AC/RMS limits and signal nets are not checked.")
+    return notes
+
+
+def _limits_html(result):
+    esc = html.escape
+    lim = result["limits"]
+    layers = "".join(
+        f"<tr><td>{esc(p['layer'])}</td><td>{p['kind']}</td><td>{p['limit']:g} {p['unit']}</td><td>{p['n_units']}</td>"
+        f"<td>{p['max_usage'] * 100:.3g}</td><td>{p['n_over']}</td><td>{p['n_near']}</td><td>{esc(p['worst_id'])}</td></tr>"
+        for p in lim["per_layer"]
+    )
+    layers += "".join(
+        f"<tr><td>{esc(n['layer'])}</td><td>{n['kind']}</td><td colspan='6'>not compared: {esc(n['reason'])}</td></tr>"
+        for n in lim["not_compared"]
+    )
+    top = "".join(
+        f"<tr><td>{esc(u['id'])}</td><td>{u['kind']}</td><td>{esc(u['layer'])}</td><td>{u['usage'] * 100:.3g}</td>"
+        f"<td>{u['current_a'] * 1000:.4g}</td><td>"
+        + (f"{u['width_um']:.4g} um" if u["kind"] == "wire" else f"{u['n_cuts']} cuts")
+        + f"</td><td>{u['j_ma_cm2']:.4g}</td><td>{'W' if u['kind'] == 'wire' else 'V'}{u['j_rank']}</td>"
+        f"<td>{'yes' if u['offset_match'] else ''}</td></tr>"
+        for u in lim["top"]
+    )
+    not_run = "".join(
+        "<div class='card'><p><strong>The balance check was not run for this design</strong> (check A2).</p>"
+        f"<p>{esc(c['detail'])}</p></div>"
+        for c in result["checks"] if c["id"] == "A2" and c["passed"] is None
+    )
+    conditions = "".join(f"<li>{esc(t)}</li>" for t in limit_conditions(result))
+    undefined = "".join(f"<li>{esc(u['id'])}: {esc(u['reason'])}</li>" for u in lim["undefined"])
+    return "".join(
+        [
+            "<h2>Comparison with the technology file's current limits</h2>",
+            not_run,
+            f"<div class='card'><p>{esc(limit_headline(result))}</p>",
+            f"<p>This changes if:</p><ul>{conditions}</ul>" if conditions else "",
+            "</div>",
+            "<ul>", "".join(f"<li>{esc(t)}</li>" for t in _limit_notes(result)), "</ul>",
+            f"<p class='mut'>Usage is current over the limit. 'Near' counts {lim['near_fraction'] * 100:g}% to 100% of the limit; "
+            "'over' counts above 100%. 'Offset rule' marks a via matched although neither end of its em.rpt row is at it.</p>",
+            "<div class='t'><table><tr><th>Layer</th><th>Kind</th><th>Limit</th><th>Compared</th><th>Max usage (%)</th>"
+            f"<th>Over</th><th>Near</th><th>Highest unit</th></tr>{layers}</table></div>",
+            "<h3>Highest usage</h3>",
+            "<div class='t'><table><tr><th>Unit</th><th>Kind</th><th>Layer</th><th>Usage (%)</th><th>Current (mA)</th>"
+            f"<th>Width or cuts</th><th>J (MA/cm²)</th><th>Place by J</th><th>Offset rule</th></tr>{top}</table></div>",
+            f"<h3>Without a comparable limit</h3><ul>{undefined}</ul>" if undefined else "",
+        ]
+    )
+
+
+def _glossary(result):
+    entries = dict(GLOSSARY)
+    if _other_platform(result):
+        entries["Rail / strap"] = ("Rails are the long thin power or ground lines along the cell rows; straps are the wide lines in "
+                                   "higher layers.")
+    if _no_pin_rows(result):
+        del entries["Pin connection"]
+    return entries.items()
+
+
 def build_html(result):
     esc = html.escape
     d, a = result["design"], result["assumptions"]
@@ -919,11 +1336,15 @@ def build_html(result):
         resolution_sentence(result),
         "Only the VSS (ground) net is analysed, not the power net." if _net_type(result) == "ground"
         else f"Only the {d['net']} net is analysed, not the ground net.",
-        f"Pin connections ({result['pin_stats']['count']}) are excluded, so metal inside cells is not ranked.",
-        "No allowed-current limits are applied: current density is compared between units, not against a limit.",
+        GRID_LINKS_NOTE if _no_pin_rows(result)
+        else f"Pin connections ({result['pin_stats']['count']}) are excluded, so metal inside cells is not ranked.",
+        "The ranking itself applies no current limits; the comparison with the technology file's limits is in its own section."
+        if "limits" in result
+        else "No allowed-current limits are applied: current density is compared between units, not against a limit.",
         "No lifetimes in years are given, only 'times longer than the first to fail'. Wires and vias are never compared on lifetime.",
         "The Blech effect (short wires resisting electromigration) is not modelled. This is not a signoff result.",
     ]
+    limits += [note for note in (_stub_note(result), _via_resistance_note(result)) if note]
     stats = (
         f"<li>Rows in the current report: {d['n_rows']}; with current: {d['n_nonzero_rows']}; ranked pieces: {d['n_segments']}; "
         f"rows that matched nothing: {d['n_unmatched_rows']}.</li>"
@@ -934,9 +1355,10 @@ def build_html(result):
         f"<li>Block pins of the net: "
         + (", ".join(f"{esc(p['name'])} ({p['n_shapes']} shapes, {p['n_top_shapes']} on {esc(str(a['top_layer']))})" for p in a["supply_pins"]["pins"]) or "none")
         + f"; {a['supply_pins']['n_top_wires_overlapped']} of {a['supply_pins']['n_top_wires']} {esc(str(a['top_layer']))} wire rectangles overlap a pin shape.</li>"
-        f"<li>Pin connections: {result['pin_stats']['count']}, summed {result['pin_stats']['sum_a']:.4g} A, largest "
-        f"{result['pin_stats']['max_a']:.4g} A.</li>"
-        f"<li>Grid rows per layer (with current / all): "
+        + ("" if _no_pin_rows(result) else
+           f"<li>Pin connections: {result['pin_stats']['count']}, summed {result['pin_stats']['sum_a']:.4g} A, largest "
+           f"{result['pin_stats']['max_a']:.4g} A.</li>")
+        + f"<li>Grid rows per layer (with current / all): "
         + ", ".join(f"{esc(k)} {g['nonzero']}/{g['total']}" for k, g in sorted(result["grid_rows"].items()))
         + "</li>"
         f"<li>Via current added without sign (A2u, information only), per adjacent layer pair, over {_words(result)['current']}: "
@@ -960,7 +1382,9 @@ def build_html(result):
             "</style></head><body>",
             f"<h1>Which {_words(result)['kind']} wires and vias wear out first? {esc(d['name'])}, {esc(d['net'])}</h1>",
             f"<p class='mut'>A ranking of the {esc(d['net'])} {_words(result)['kind']} grid by current density (how hard each piece of metal is being pushed), "
-            "turned into a relative wear order with Black's equation. It ranks pieces against each other, not against a limit.</p>",
+            "turned into a relative wear order with Black's equation. "
+            + ("The ranking compares pieces with each other; a separate section compares current with the technology file's limits.</p>"
+               if "limits" in result else "It ranks pieces against each other, not against a limit.</p>"),
             "<h2>Short answers</h2>", answers,
             "<h2>Where the stress is</h2>",
             f"<img alt='Die map of current density' src='data:image/png;base64,{_die_map_png(result)}'>",
@@ -974,6 +1398,7 @@ def build_html(result):
             "<h2>Per-layer summary</h2>",
             "<div class='t'><table><tr><th>Layer</th><th>Kind</th><th>Pieces</th><th>Max J (MA/cm²)</th><th>Summed current (A)</th></tr>",
             layers, "</table></div>",
+            _limits_html(result) if "limits" in result else "",
             "<h2>What if the chip is warmer in some places?</h2>",
             "<p class='mut'>Each row is one made-up temperature pattern and set of constants. The hottest spot of the pattern is ΔT above "
             f"{a['t_base_c']} °C.</p>",
@@ -981,7 +1406,7 @@ def build_html(result):
             "<h2>Checks</h2>",
             "<div class='t'><table><tr><th>ID</th><th>Check</th><th>Result</th><th>Detail</th></tr>", checks, "</table></div>",
             "<h2>What this cannot tell you</h2><ul>", "".join(f"<li>{esc(t)}</li>" for t in limits), "</ul>",
-            "<h2>Glossary</h2><dl>", "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in GLOSSARY), "</dl>",
+            "<h2>Glossary</h2><dl>", "".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in _glossary(result)), "</dl>",
             "<details><summary>Technical statistics</summary><ul>", stats, "</ul></details>",
             "</body></html>",
         ]

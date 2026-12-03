@@ -9,6 +9,10 @@ Collect what the electromigration ranking needs for one routed design:
   vsrc.loc        supply points given to PDNSim (--supply quad only)
   via_flow.csv    direction of the current in every via, from a solve of PDNSim's exported circuit (em_solve.py)
   solve.json      summary of that solve (solve.log holds its messages)
+  stub.lib, stub.json, stub.log
+                  sky130hd only: zero-power liberty entries for the cells that have none, which they are, and the database's
+                  resistance of one via cut per cut layer
+  load_signs.json sky130hd only: how many loads of the exported circuit are positive, negative and zero
 
 From flow/ (needs Docker; reads results/ and platforms/ read-only):
   python3 util/ml/congestion/reliability/extract_em_segments.py --design nangate45/gcd
@@ -22,7 +26,10 @@ PDNSim the bump pitch and size (--bump-pitch, --bump-size, um) and fails unless 
 also passes PDNSim's -bump_interval). All three are
 what-if layouts; the database is never written back. --supply nopin is refused (and its files removed) when the design has no such pin,
 since it would repeat the design's own run. A directory that holds a different run is never overwritten.
-Only nangate45 is set up: its technology file gives metal thickness.
+nangate45 and sky130hd are set up: their technology files give metal thickness. On sky130hd write_pg_spice stops with an
+error while a cell in the design has no liberty entry (taps and fillers), so a stub liberty giving those cells zero power is
+read after the platform's. If the circuit export or its solve still fails there, the extraction finishes without
+sources.txt, via_flow.csv and solve.json and meta.json records why. No setRC file is sourced.
 """
 
 import argparse
@@ -41,14 +48,28 @@ PLATFORMS = {
         "voltage": 1.1,
         "dbu": 2000,
         "nets": {"VDD": 1.1, "VSS": 0.0},
-    }
+    },
+    "sky130hd": {
+        "lib": "lib/sky130_fd_sc_hd__tt_025C_1v80.lib",
+        "tech_lef": "lef/sky130_fd_sc_hd.tlef",
+        "voltage": 1.8,
+        "dbu": 1000,
+        "nets": {"VDD": 1.8, "VSS": 0.0},
+        "pin_layer": "met1",
+        "stub_liberty": True,
+        "solve_may_fail": True,
+    },
 }
 DEFAULT_ACTIVITY = 0.1
 DEFAULT_DUTY = 0.5
 SUPPLY_SUFFIX = {"design": "", "nopin": "_nopin", "quad": "_quad", "bumps": "_bumps"}
 VSRC_SIZE_UM = 1.0  # a point snaps to the nearest top-layer node; this size window keeps it to one node
 OUTPUT_FILES = ("em.rpt", "ir_report.txt", "power_report.txt", "geometry.json", "geometry.log", "meta.json", "ranking.json", "report.html",
-                "run.tcl", "sources.txt", "vsrc.loc", "via_flow.csv", "solve.json", "solve.log")
+                "run.tcl", "sources.txt", "vsrc.loc", "via_flow.csv", "solve.json", "solve.log",
+                "stub.lib", "stub.json", "stub.log", "load_signs.json")
+SOLVE_FILES = ("sources.txt", "via_flow.csv", "solve.json")
+EXPORT_FAILED = "[em] circuit export failed:"
+LIBERTY_CELL = re.compile(r'^\s*cell\s*\(\s*"?([^")\s]+)"?\s*\)', re.M)
 _OPENROAD = "B=$(command -v openroad || echo /OpenROAD-flow-scripts/tools/install/OpenROAD/bin/openroad); "
 
 
@@ -88,6 +109,74 @@ def extract_geometry(odb_path: str, net_name: str, out_path: str) -> None:
         json.dump({"die": [die.xMin() / dbu, die.yMin() / dbu, die.xMax() / dbu, die.yMax() / dbu],
                    "net": net_name, "sig_type": str(net.getSigType()), "wires": wires, "vias": vias, "pins": pins}, f)
     print(f"[em] geometry: {len(wires)} wire shapes, {len(vias)} vias, {len(pins)} pins -> {out_path}")
+
+
+def stub_liberty(lib_text: str, masters: dict) -> str:
+    """A liberty giving zero power to `masters` (name -> [(pin, signal type, direction)]), with the header of `lib_text`."""
+    header = lib_text[: LIBERTY_CELL.search(lib_text).start()]
+    header = re.sub(r'library\s*\("[^"]*"\)', 'library ("em_zero_power_stub")', header, count=1)
+    cells = []
+    for name, pins in sorted(masters.items()):
+        body = []
+        for pin, sig_type, direction in sorted(pins):
+            if sig_type not in ("POWER", "GROUND"):
+                body.append(f'pin ("{pin}") {{ direction : "{direction.lower()}"; }}')
+                continue
+            block = re.search(r'pg_pin\s*\("%s"\)\s*\{[^{}]*\}' % re.escape(pin), lib_text)
+            if not block:
+                raise ValueError(f"the platform library has no pg_pin {pin!r} to copy for {name}")
+            # the related bias pin may not exist on this cell
+            body.append(re.sub(r"\n\s*related_bias_pin[^\n]*", "", block.group(0)))
+        cells.append(f'    cell ("{name}") {{\n        cell_leakage_power : 0.0;\n        ' + "\n        ".join(body) + "\n    }\n")
+    return header + "".join(cells) + "}\n"
+
+
+def write_stub(odb_path: str, lib_path: str, out_path: str, summary_path: str) -> None:
+    """Runs inside OpenROAD (`openroad -python`)."""
+    import odb
+
+    with open(lib_path) as f:
+        lib_text = f.read()
+    known = set(LIBERTY_CELL.findall(lib_text))
+    db = odb.dbDatabase.create()
+    odb.read_db(db, odb_path)
+    masters, instances = {}, 0
+    for inst in db.getChip().getBlock().getInsts():
+        master = inst.getMaster()
+        if master.getName() in known:
+            continue
+        instances += 1
+        masters[master.getName()] = [(t.getName(), str(t.getSigType()), str(t.getIoType())) for t in master.getMTerms()]
+    with open(out_path, "w") as f:
+        f.write(stub_liberty(lib_text, masters))
+    cuts = {layer.getName(): layer.getResistance() for layer in db.getTech().getLayers() if str(layer.getType()) == "CUT"}
+    with open(summary_path, "w") as f:
+        json.dump({"masters": sorted(masters), "instances": instances, "cut_resistance_ohm": cuts}, f)
+    print(f"[em] stub liberty: {len(masters)} cells, {instances} instances -> {out_path}")
+
+
+def write_load_signs(netlist_path: str, out_path: str) -> None:
+    """Runs in the container with python3: the counts that tell why a solve refused the loads."""
+    sys.path.insert(0, _HERE)
+    import em_solve
+
+    loads = em_solve.parse_pg_spice(netlist_path)["I"].values()
+    with open(out_path, "w") as f:
+        json.dump({"positive": sum(a > 0 for a in loads), "negative": sum(a < 0 for a in loads), "zero": sum(a == 0 for a in loads)}, f)
+
+
+def solve_failure(out_dir: str):
+    """Why the folder has no usable circuit export and solve, or None."""
+    with open(os.path.join(out_dir, "ir_report.txt")) as f:
+        for line in f:
+            if line.startswith(EXPORT_FAILED):
+                return f"PDNSim's circuit export (write_pg_spice) failed: {line[len(EXPORT_FAILED):].strip()}"
+    missing = [name for name in SOLVE_FILES if not os.path.exists(os.path.join(out_dir, name))]
+    if not missing:
+        return None
+    log = os.path.join(out_dir, "solve.log")
+    last = _tail(log, 1) if os.path.exists(log) and os.path.getsize(log) else "no message"
+    return f"the circuit solve wrote no {', '.join(missing)}: {last}"
 
 
 def write_vsrc(geometry_path: str, net_voltage: float, out_path: str) -> None:
@@ -181,6 +270,21 @@ def _clear_outputs(out_dir: str) -> None:
             os.remove(os.path.join(out_dir, name))
 
 
+def _tcl(lib: str, stub: bool, activity_command, net: str, net_voltage: float, supply_commands: list, analyze: str,
+         write_spice: str) -> str:
+    return (
+        f"read_liberty /plat/{lib}\n" + ("read_liberty /out/stub.lib\n" if stub else "")
+        + "read_db /design/6_final.odb\nread_spef /design/6_final.spef\nread_sdc /design/6_final.sdc\n"
+        + (f"{activity_command}\n" if activity_command else "")
+        + "report_power -digits 9 > /out/power_report.txt\n"
+        + (f"{supply_commands[0]}\n" if supply_commands else "")
+        # PDNSim ignores a voltage set on the ground net (it reports 0 V either way), so none is written for it
+        + (f"set_pdnsim_net_voltage -net {net} -voltage {net_voltage}\n" if net_voltage > 0 else "")
+        + "".join(f"{command}\n" for command in supply_commands[1:])
+        + f"{analyze}\n{write_spice}\nexit\n"
+    )
+
+
 def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: float = 1.0, supply: str = "design",
                bump_pitch=None, bump_size=None, bump_interval=None) -> None:
     sys.path.insert(0, _HERE)
@@ -227,26 +331,29 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
     if supply == "bumps":
         supply_commands.append(f"set_pdnsim_source_settings -bump_dx {bump_pitch:g} -bump_dy {bump_pitch:g} -bump_size {bump_size:g}"
                                + ("" if bump_interval is None else f" -bump_interval {bump_interval}"))
+    stub, may_fail = spec.get("stub_liberty", False), spec.get("solve_may_fail", False)
+    if may_fail:
+        # the brackets are escaped for Tcl, so the line it prints starts with EXPORT_FAILED
+        write_spice = f'if {{[catch {{{write_spice}}} message]}} {{puts "\\[em\\] circuit export failed: $message"}}'
     with open(os.path.join(out_dir, "run.tcl"), "w") as f:
-        f.write(
-            f"read_liberty /plat/{spec['lib']}\nread_db /design/6_final.odb\nread_spef /design/6_final.spef\n"
-            "read_sdc /design/6_final.sdc\n"
-            + (f"{activity_command}\n" if activity_command else "")
-            + "report_power -digits 9 > /out/power_report.txt\n"
-            + (f"{supply_commands[0]}\n" if supply_commands else "")
-            # PDNSim ignores a voltage set on the ground net (it reports 0 V either way), so none is written for it
-            + (f"set_pdnsim_net_voltage -net {net} -voltage {net_voltage}\n" if net_voltage > 0 else "")
-            + "".join(f"{command}\n" for command in supply_commands[1:])
-            + f"{analyze}\n{write_spice}\nexit\n"
-        )
+        f.write(_tcl(spec["lib"], stub, activity_command, net, net_voltage, supply_commands, analyze, write_spice))
+    sources = "grep '^V' /tmp/pg.sp > /out/sources.txt"
+    solve = f"python3 /code/em_solve.py --netlist /tmp/pg.sp --dbu {spec['dbu']} --out-dir /out > /out/solve.log 2>&1"
+    if may_fail:
+        # the failure is read back from the files by solve_failure and recorded in meta.json
+        signs = "python3 /code/extract_em_segments.py --load-signs --netlist /tmp/pg.sp --out /out/load_signs.json >> /out/stub.log 2>&1"
+        solve = f"{{ ! grep -qF '{EXPORT_FAILED}' /out/ir_report.txt && {sources} && {{ {signs}; {solve}; }}; true; }}"
+    else:
+        solve = f"{sources} && {solve}"
     # geometry reads the .odb from disk, so removing pins in memory leaves it unchanged
     script = (
         _OPENROAD + "$B -no_init -python -exit /code/extract_em_segments.py --geometry "
         f"--odb /design/6_final.odb --net {net} --out /out/geometry.json > /out/geometry.log 2>&1 && "
         + (f"python3 /code/extract_em_segments.py --make-vsrc --geometry-json /out/geometry.json --net-voltage {net_voltage:g} "
            "--out /out/vsrc.loc >> /out/geometry.log 2>&1 && " if supply == "quad" else "")
-        + "$B -no_init -exit /out/run.tcl > /out/ir_report.txt 2>&1 && grep '^V' /tmp/pg.sp > /out/sources.txt"
-        + f" && python3 /code/em_solve.py --netlist /tmp/pg.sp --dbu {spec['dbu']} --out-dir /out > /out/solve.log 2>&1"
+        + ("$B -no_init -python -exit /code/extract_em_segments.py --stub --odb /design/6_final.odb "
+           f"--liberty /plat/{spec['lib']} --out /out/stub.lib --summary /out/stub.json > /out/stub.log 2>&1 && " if stub else "")
+        + f"$B -no_init -exit /out/run.tcl > /out/ir_report.txt 2>&1 && {solve}"
     )
     cmd = [
         "docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}", "-e", "PYTHONDONTWRITEBYTECODE=1",
@@ -254,11 +361,14 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
         "-v", f"{_HERE}:/code:ro", "-v", f"{os.path.abspath(out_dir)}:/out", IMAGE, "bash", "-c", script,
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, stdin=subprocess.DEVNULL)
-    needed = [os.path.join(out_dir, n) for n in ("em.rpt", "ir_report.txt", "geometry.json", "sources.txt", "via_flow.csv", "solve.json")]
+    wanted = ("em.rpt", "ir_report.txt", "geometry.json") + (() if may_fail else SOLVE_FILES) + (("stub.json",) if stub else ())
+    needed = [os.path.join(out_dir, n) for n in wanted]
     if result.returncode != 0 or not all(os.path.exists(p) for p in needed):
         raise SystemExit(
             f"Extraction failed (exit {result.returncode}). Last lines of ir_report.txt:\n"
-            f"{_tail(os.path.join(out_dir, 'ir_report.txt'))}\nLast lines of geometry.log:\n"
+            f"{_tail(os.path.join(out_dir, 'ir_report.txt'))}\n"
+            + (f"Last lines of stub.log:\n{_tail(os.path.join(out_dir, 'stub.log'))}\n" if stub else "")
+            + f"Last lines of geometry.log:\n"
             f"{_tail(os.path.join(out_dir, 'geometry.log'))}\nLast lines of solve.log:\n"
             f"{_tail(os.path.join(out_dir, 'solve.log'))}\n{result.stderr[-500:]}"
         )
@@ -274,6 +384,21 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
             if not os.listdir(out_dir):
                 os.rmdir(out_dir)
             raise SystemExit(f"{design} has no {net} pin, so --supply nopin would repeat the design's own run; nothing was written. Use --supply design.")
+    extra_meta = {}
+    if stub:
+        summary = em_core.read_json(os.path.join(out_dir, "stub.json"))
+        extra_meta["cut_resistance_ohm"] = summary.pop("cut_resistance_ohm")
+        extra_meta["stub_liberty"] = summary
+    failure = solve_failure(out_dir) if may_fail else None
+    if failure:
+        for name in SOLVE_FILES:
+            if os.path.exists(os.path.join(out_dir, name)):
+                os.remove(os.path.join(out_dir, name))
+        extra_meta["solve_failure"] = failure
+        signs = os.path.join(out_dir, "load_signs.json")
+        if os.path.exists(signs):
+            extra_meta["load_signs"] = em_core.read_json(signs)
+        print(f"[em] no circuit solve for this run: {failure}")
     bump_meta = {}
     if supply == "bumps":
         with open(os.path.join(out_dir, "ir_report.txt")) as f:
@@ -297,7 +422,8 @@ def run_design(design: str, tag: str, net: str, out_dir: str, activity_scale: fl
                    "tech_lef": os.path.join("platforms", platform, spec["tech_lef"]),
                    "net_type": "power" if net_voltage > 0 else "ground", "net_voltage": net_voltage,
                    "supply_voltage": spec["voltage"], "activity_scale": activity_scale,
-                   "activity_command": activity_command, "solve": "pg_spice", **bump_meta}, f)
+                   "activity_command": activity_command, "solve": None if failure else "pg_spice", **bump_meta,
+                   **({"pin_layer": spec["pin_layer"]} if "pin_layer" in spec else {}), **extra_meta}, f)
     print(f"[em] wrote {out_dir}")
 
 
@@ -318,11 +444,22 @@ def main():
     ap.add_argument("--make-vsrc", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--geometry-json", help=argparse.SUPPRESS)
     ap.add_argument("--net-voltage", type=float, help=argparse.SUPPRESS)
+    ap.add_argument("--stub", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--liberty", help=argparse.SUPPRESS)
+    ap.add_argument("--load-signs", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--netlist", help=argparse.SUPPRESS)
+    ap.add_argument("--summary", help=argparse.SUPPRESS)
     ap.add_argument("--odb", help=argparse.SUPPRESS)
     ap.add_argument("--out", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.geometry:
         extract_geometry(args.odb, args.net, args.out)
+        return
+    if args.stub:
+        write_stub(args.odb, args.liberty, args.out, args.summary)
+        return
+    if args.load_signs:
+        write_load_signs(args.netlist, args.out)
         return
     if args.make_vsrc:
         write_vsrc(args.geometry_json, args.net_voltage, args.out)

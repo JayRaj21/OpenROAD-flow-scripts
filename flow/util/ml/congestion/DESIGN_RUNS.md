@@ -95,6 +95,60 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 (result) — sky130hd current-limit comparison: nothing over under the stated conditions, and the conditions matter
+
+Built, independently reviewed, one correction round (checked by tests and by
+me, not by a further independent reviewer). Five sky130hd designs, VDD, as
+designed, default activity. Limits: `DCCURRENTDENSITY AVERAGE` from the
+technology file, Tj = 90 C, vias read per cut.
+
+**Headline.** Under PDNSim's supply model, per cut, at 90 C, nothing exceeds
+its limit. That statement does not survive changes in its conditions.
+
+| | gcd | ibex | aes | riscv32i | jpeg |
+|---|---|---|---|---|---|
+| Largest usage (a met4-met5 via) | 59.4% | 5.1% | 74.9% | 6.6% | 48.7% |
+| Units at 50% or more | 3 | 0 | 95 | 0 | 0 |
+| Balance check (A2) | pass | not computed | not computed | not computed | not computed |
+| ESTIMATE at 105 C: combinations (of 6) with something over | 5 | 0 | 6 | 0 | 3 |
+| Vias over if the value were per via array | 1 | 0 | 311 | 0 | 21 |
+
+The 105 C figures scale the limit with Black's equation (Ea 0.7-1.1 eV, n 1-2);
+they are not part of the technology file, and the 125 C values above 1000% are
+long extrapolations. The ranking in the same reports assumes 105 C and above,
+and power comes from a 25 C library. met5 is not compared: every met5 node is a
+supply point in PDNSim's model, so via4 currents reflect only the load below
+each via.
+
+**Route taken, including what failed.** `write_pg_spice` fails (`map::at`) on
+sky130hd unless cells with no liberty data (tap, filler) are dealt with. A
+two-run design (circuit from a run with them removed) failed: rail nodes moved
+and gcd's balance check read 0.961. Adopted: a generated stub liberty giving
+those masters zero power; em.rpt and power_report.txt are byte-identical to a
+plain run on all five designs (checked during development, not by each run).
+Four designs still lack the balance check because a few loads are negative and
+the solve guard refuses them (unchanged); the reviewer traced aes's to antenna
+diodes with negative internal power in the platform library. One fallback via
+matching rule was added (em.rpt row ends offset from the via); the review
+verified it against the netlist, and the worst via on gcd, aes, riscv32i and
+jpeg depends on it. No setRC is sourced; database via resistances equal the
+repo's setRC.tcl, via3/via4 look low and are unverified (a reviewer's rerun with
+higher recalled values lowered the largest usage).
+
+**Review findings fixed.** Every usage figure and the matching were confirmed
+by an independent script. The first report stated "nothing over" without the
+temperature, per-cut, supply and activity conditions; they are now beside the
+headline with computed figures.
+
+**Limits.** Not signoff, no lifetimes; grid-to-cell links and cell metal not
+checked; default activity; DC average only, no AC/RMS, no Blech; "per cut" is
+read from the file's comment, not confirmed against a reference; some reviewer
+sentences in the reports are fixed text and would go stale if a design were
+re-routed; the limit parser cannot read the gf180 or ihp-sg13g2 files.
+
+**Next (user's order).** README; one thin entry script with a demo command;
+whole-branch review.
+
 ### 2026-12-02 — sky130hd limits: the two-run design failed; next route and its rules (written before trying it)
 
 With currents from the unmodified design and the circuit from a run with the

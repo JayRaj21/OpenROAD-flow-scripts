@@ -78,8 +78,10 @@ def _check_status(check: dict) -> str:
     return em_ranking._status(check)
 
 
-def _a2_remedy(directory: str, checks: list) -> str:
+def _a2_remedy(directory: str, checks: list, meta: dict) -> str:
     """What to do about a run whose A2 is not computed."""
+    if meta.get("solve_failure"):
+        return "extraction recorded why there is no circuit solve; see meta.json"
     if not all(os.path.exists(os.path.join(directory, n)) for n in (em_core.VIA_FLOW, em_core.SOLVE_META)):
         return "no circuit solve in the folder; re-run extraction"
     if any(c["id"] == "A2" and c.get("status") == "not computed" for c in checks):
@@ -101,7 +103,7 @@ def load_run(directory: str) -> dict:
         "units": {u["id"]: {"kind": u["kind"], "j": u["j_ma_cm2"], "layer": u["layer"], "x": u["x"], "y": u["y"], "rank": u["rank"]}
                   for u in ranking["units"]},
         "checks": {c["id"]: _check_status(c) for c in ranking["checks"]},
-        "a2_remedy": _a2_remedy(directory, ranking["checks"]),
+        "a2_remedy": _a2_remedy(directory, ranking["checks"], meta),
         "top_layer": ranking["assumptions"]["top_layer"], "grid_rows": ranking["grid_rows"],
         "n_unmatched_rows": ranking["design"]["n_unmatched_rows"], "die_um": geometry.get("die"), **_bump_fields(meta),
         **_bump_factor(meta),

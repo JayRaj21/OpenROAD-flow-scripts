@@ -71,6 +71,101 @@ def parse_thickness(lef_path: str) -> dict:
     return out
 
 
+def _lef_layers(lef_path: str) -> list:
+    """Layer definitions of a tech LEF in file order: name, type, single-value width and DCCURRENTDENSITY lines."""
+    layers, current = [], None
+    with open(lef_path) as f:
+        for line in f:
+            # a layer definition has no semicolon; "LAYER x ;" inside a via names an existing layer
+            start = re.match(r"\s*LAYER\s+(\S+)\s*(?:#.*)?$", line)
+            if start:
+                current = {"name": start.group(1), "type": None, "width": None, "dc": []}
+                layers.append(current)
+                continue
+            if current is None or line.lstrip().startswith("#"):
+                continue
+            words = line.split()
+            if words[:2] == ["END", current["name"]]:
+                current = None
+                continue
+            kind = re.match(r"\s*TYPE\s+(\w+)\s*;", line)
+            width = re.match(r"\s*WIDTH\s+([0-9.eE+-]+)\s*;", line)
+            if kind:
+                current["type"] = kind.group(1)
+            elif width:
+                current["width"] = float(width.group(1))
+            elif words[:1] == ["DCCURRENTDENSITY"]:
+                current["dc"].append(line.strip())
+    return layers
+
+
+def layer_order(lef_path: str) -> dict:
+    """Routing layer name -> position from the bottom, in the order a tech LEF defines them."""
+    routing = [layer["name"] for layer in _lef_layers(lef_path) if layer["type"] == "ROUTING"]
+    return {name: i for i, name in enumerate(routing)}
+
+
+def parse_current_limits(lef_path: str) -> dict:
+    """DC average current limits of a tech LEF (single-value form only), or {} when it gives none."""
+    layers = _lef_layers(lef_path)
+    if not any(layer["dc"] for layer in layers):
+        return {}
+    wire, via, cut_width, temperatures = {}, {}, {}, set()
+    cut_between, below, cut = {}, None, None
+    for layer in layers:
+        name = layer["name"]
+        if layer["type"] == "CUT":
+            cut = name
+        elif layer["type"] == "ROUTING":
+            if below is not None and cut is not None:
+                cut_between[(below, name)] = cut
+            below, cut = name, None
+        for line in layer["dc"]:
+            m = re.match(r"DCCURRENTDENSITY\s+AVERAGE\s+([0-9.eE+-]+)\s*;(.*)$", line)
+            if not m:
+                raise ValueError(f"{lef_path}: layer {name} has a DCCURRENTDENSITY form that is not a single value: {line!r}")
+            if layer["type"] not in ("ROUTING", "CUT"):
+                raise ValueError(f"{lef_path}: layer {name} has a current limit but is neither ROUTING nor CUT")
+            unit = "mA/um" if layer["type"] == "ROUTING" else "mA per via"
+            comment = m.group(2)
+            temperature = re.search(r"Tj\s*=\s*([0-9.]+)\s*oC", comment)
+            if unit not in comment or temperature is None:
+                raise ValueError(f"{lef_path}: layer {name}: the comment must give {unit!r} and 'Tj = <T>oC': {line!r}")
+            temperatures.add(float(temperature.group(1)))
+            if layer["type"] == "ROUTING":
+                wire[name] = float(m.group(1))
+            else:
+                if layer["width"] is None:
+                    raise ValueError(f"{lef_path}: cut layer {name} has a current limit but no WIDTH")
+                via[name] = float(m.group(1))
+                cut_width[name] = layer["width"]
+    if len(temperatures) != 1:
+        raise ValueError(f"{lef_path}: current limits are given at different temperatures: {sorted(temperatures)}")
+    return {"wire_ma_per_um": wire, "via_ma_per_cut": via, "cut_between": cut_between, "cut_width_um": cut_width,
+            "temperature_c": temperatures.pop()}
+
+
+def library_temperature_c(run_tcl_path: str):
+    """Temperature (C) in the name of the first library a run read (..._025C_... or ..._n40C_...), or None."""
+    if not os.path.exists(run_tcl_path):
+        return None
+    with open(run_tcl_path) as f:
+        m = re.search(r"^read_liberty\s+\S*?_(n?)(\d+)C_", f.read(), re.M)
+    return None if m is None else (-1 if m.group(1) else 1) * float(m.group(2))
+
+
+def setrc_matches(setrc_path: str, cut_ohm: dict):
+    """Whether every via resistance a setRC.tcl sets equals the database's, or None if it cannot be compared."""
+    if not os.path.exists(setrc_path):
+        return None
+    with open(setrc_path) as f:
+        found = re.findall(r"^set_layer_rc\s+-via\s+(\S+)\s+-resistance\s+(\S+)", f.read(), re.M)
+    if not found:
+        return None
+    # setRC.tcl is in the platform library's resistance unit, kohm
+    return all(layer in cut_ohm and math.isclose(cut_ohm[layer], float(value) * 1000, rel_tol=1e-6) for layer, value in found)
+
+
 def load_em_rows(path: str) -> list:
     rows = []
     with open(path) as f:
@@ -128,6 +223,13 @@ def _via_match(row: dict, vias: list):
     return best
 
 
+def _offset_via_match(row: dict, vias: list, order: dict):
+    """The via at the lower end's x and the upper end's y: PDNSim can move both end nodes of a via resistor off the via."""
+    lower, upper = sorted((0, 1), key=lambda i: order[row[f"layer{i}"]])
+    x, y = row[f"x{lower}"], row[f"y{upper}"]
+    return _via_match(dict(row, x0=x, y0=y, x1=x, y1=y), vias)
+
+
 def _wires_by_layer(wires: list) -> dict:
     out = {}
     for idx, (layer, x0, y0, x1, y1) in enumerate(wires):
@@ -135,16 +237,22 @@ def _wires_by_layer(wires: list) -> dict:
     return out
 
 
-def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = MIN_ZERO_CURRENT_A) -> dict:
+def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = MIN_ZERO_CURRENT_A,
+                   order: dict | None = None) -> dict:
     """Split rows into grid-wire and via segments, pin connections and unmatched rows.
 
     Rows at or below zero_a are dropped from the lists but grid rows are counted in grid_rows. Wire segments sit at the
-    row midpoint, via segments at the via instance.
+    row midpoint, via segments at the via instance. With a layer order, a via row that no via is near may match the via at
+    its lower end's x and upper end's y.
     """
     by_layer = _wires_by_layer(geometry["wires"])
     segments, pins, unmatched, duplicates = [], [], [], []
     grid_rows = {}
     claimed = set()
+    n_offset = 0
+    if order is not None:
+        # rows that need the offset rule go last, so it never takes a via from a row that matches normally
+        rows = sorted(rows, key=lambda r: r["layer0"] != r["layer1"] and _via_match(r, geometry["vias"]) is None)
     for r in rows:
         nonzero = r["current_a"] > zero_a
         mx, my = (r["x0"] + r["x1"]) / 2, (r["y0"] + r["y1"]) / 2
@@ -164,11 +272,14 @@ def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = 
             if t is None:
                 unmatched.append(r)
                 continue
-            area, kind, name, unit = width * t, "wire", r["layer0"], f"w{idx}"
+            area, kind, name, unit, extra = width * t, "wire", r["layer0"], f"w{idx}", {}
         else:
             if not nonzero:
                 continue
             idx = _via_match(r, geometry["vias"])
+            offset = idx is None and order is not None
+            if offset:
+                idx = _offset_via_match(r, geometry["vias"], order)
             if idx is None or geometry["vias"][idx]["cut_area_um2"] <= 0:
                 unmatched.append(r)
                 continue
@@ -176,16 +287,18 @@ def build_segments(rows: list, geometry: dict, thickness: dict, zero_a: float = 
                 duplicates.append(r)
                 continue
             claimed.add(idx)
+            n_offset += offset
+            extra = {"offset_match": True} if offset else {}
             area, kind, width = geometry["vias"][idx]["cut_area_um2"], "via", None
             mx, my = geometry["vias"][idx]["x"], geometry["vias"][idx]["y"]
             name, unit = "-".join(sorted([r["layer0"], r["layer1"]])), f"v{idx}"
         segments.append(
             {"unit": unit, "kind": kind, "layer": name, "x": mx, "y": my, "x0": r["x0"], "y0": r["y0"], "x1": r["x1"],
              "y1": r["y1"], "length_um": math.hypot(r["x1"] - r["x0"], r["y1"] - r["y0"]), "width_um": width,
-             "current_a": r["current_a"], "area_um2": area, "j_ma_cm2": r["current_a"] / area * A_PER_UM2_TO_MA_PER_CM2}
+             "current_a": r["current_a"], "area_um2": area, "j_ma_cm2": r["current_a"] / area * A_PER_UM2_TO_MA_PER_CM2, **extra}
         )
     return {"segments": segments, "pin_connections": pins, "unmatched": unmatched, "duplicate_via_rows": duplicates,
-            "grid_rows": grid_rows}
+            "grid_rows": grid_rows, "offset_via_rows": n_offset}
 
 
 def _digits_after_point(number: str) -> int:
@@ -257,7 +370,7 @@ def load_via_flow(path: str):
 
 
 def signed_conservation(rows: list, flow: dict, total_a: float, zero_a: float, net_type: str, load_polarity: str,
-                        source_layers: list, load_layers: list):
+                        source_layers: list, load_layers: list, order: dict | None = None):
     """Per adjacent layer pair, the signed sum of em.rpt via currents over the supply current.
 
     Positive is the main direction of the net (down for power, up for ground). Directions come from the solved netlist,
@@ -266,12 +379,13 @@ def signed_conservation(rows: list, flow: dict, total_a: float, zero_a: float, n
     """
     if load_polarity not in LOAD_POLARITIES:
         return None
+    index = _layer_index if order is None else order.__getitem__
     physical = 1 if load_polarity == PHYSICAL_POLARITY[net_type] else -1
     toward_main = physical * MAIN_DOWN[net_type]
     pairs = {}
     for key, current in sorted((_via_key(r), r["current_a"]) for r in rows if r["layer0"] != r["layer1"]):
         p = pairs.setdefault("-".join(sorted([key[0], key[3]])), {
-            "lower": _layer_index(key[0]), "net_a": 0.0, "abs_a": 0.0, "n_undetermined": 0, "undetermined_a": 0.0,
+            "lower": index(key[0]), "net_a": 0.0, "abs_a": 0.0, "n_undetermined": 0, "undetermined_a": 0.0,
             "n_reverse": 0, "reverse_a": 0.0})
         p["abs_a"] += current
         down = flow.get(key)
@@ -291,8 +405,8 @@ def signed_conservation(rows: list, flow: dict, total_a: float, zero_a: float, n
             "pair": name, "net_a": net, "ratio": net / total_a, "lo": (net - unknown) / total_a, "hi": (net + unknown) / total_a,
             "n_undetermined": p["n_undetermined"], "undetermined_a": unknown, "n_reverse": p["n_reverse"],
             "reverse_a": p["reverse_a"], "reverse_share": p["reverse_a"] / total_a, "abs_ratio": p["abs_a"] / total_a,
-            "applicable": (bool(source_layers) and bool(load_layers) and all(_layer_index(s) > lower for s in source_layers)
-                           and all(_layer_index(s) <= lower for s in load_layers)),
+            "applicable": (bool(source_layers) and bool(load_layers) and all(index(s) > lower for s in source_layers)
+                           and all(index(s) <= lower for s in load_layers)),
         })
     return out
 
@@ -511,6 +625,36 @@ def worst_overlap(score_a, score_b, frac=0.1) -> float:
     return len(top_a & top_b) / k
 
 
+def via_resistance_per_cut(path: str, vias: list, order: dict) -> dict:
+    """Layer pair -> [lowest, highest] resistance (ohm) of one cut, from via_flow.csv rows matched to via instances."""
+    out = {}
+    with open(path) as f:
+        for r in csv.DictReader(f):
+            row = {"layer0": r["layer0"], "x0": float(r["x0"]), "y0": float(r["y0"]), "layer1": r["layer1"], "x1": float(r["x1"]),
+                   "y1": float(r["y1"])}
+            idx = _via_match(row, vias)
+            if idx is None:
+                idx = _offset_via_match(row, vias, order)
+            if idx is None:
+                continue
+            value = float(r["r_ohm"]) * vias[idx]["n_cuts"]
+            pair = "-".join(sorted([r["layer0"], r["layer1"]]))
+            low, high = out.get(pair, (value, value))
+            out[pair] = [min(low, value), max(high, value)]
+    return out
+
+
+def database_via_resistance(cut_ohm: dict, vias: list, cut_between: dict, order: dict) -> dict:
+    """Layer pair -> [ohm, ohm] of one cut, from the database's cut layers, for the pairs the net's vias join."""
+    out = {}
+    for via in vias:
+        metals = tuple(sorted(via["metals"], key=order.__getitem__))
+        layer = cut_between.get(metals)
+        if layer in cut_ohm:
+            out["-".join(metals)] = [cut_ohm[layer], cut_ohm[layer]]
+    return out
+
+
 def load_design(directory: str, flow_dir: str = ".") -> dict:
     meta = read_json(os.path.join(directory, "meta.json"))
     geometry = read_json(os.path.join(directory, "geometry.json"))
@@ -518,29 +662,44 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
     sig_type = geometry.get("sig_type")
     if sig_type is not None and sig_type != SIG_TYPE[net_type]:
         raise ValueError(f"net {meta['net']} is {net_type} in meta.json but {sig_type} in the database")
-    thickness = parse_thickness(os.path.join(flow_dir, meta["tech_lef"]))
+    lef_path = os.path.join(flow_dir, meta["tech_lef"])
+    thickness = parse_thickness(lef_path)
+    pin_layer = meta.get("pin_layer", PIN_LAYER)
+    # only platforms that name a pin layer need the LEF's order: li1 and met1 end in the same digit
+    order = layer_order(lef_path) if "pin_layer" in meta else None
     rows = load_em_rows(os.path.join(directory, "em.rpt"))
     ir_path = os.path.join(directory, IR_REPORT)
     sources_path = os.path.join(directory, SOURCES)
     power = read_total_power(directory)
     total = total_supply_current(ir_path, meta.get("supply_voltage") if net_type == "ground" else None, power["watts"])
     zero_a = zero_current_threshold(total)
-    built = build_segments(rows, geometry, thickness, zero_a)
+    built = build_segments(rows, geometry, thickness, zero_a, order)
     nonzero = sum(r["current_a"] > zero_a for r in rows)
     pins = built["pin_connections"]
     pin_sum = sum(r["current_a"] for r in pins)
     via_rows = [r for r in rows if r["layer0"] != r["layer1"] and r["current_a"] > zero_a]
     via_total = sum(r["current_a"] for r in via_rows)
     via_matched = sum(s["current_a"] for s in built["segments"] if s["kind"] == "via")
-    signed, agreement, solve_meta = None, None, None
+    signed, agreement, solve_meta, via_resistance = None, None, None, None
     loaded = load_via_flow(os.path.join(directory, VIA_FLOW))
     if loaded is not None:
         flow, n_multi = loaded
         solve_meta = read_json(os.path.join(directory, SOLVE_META))
         signed = signed_conservation(rows, flow, total, zero_a, net_type, solve_meta["load_polarity"],
-                                     solve_meta["source_layers"], solve_meta["load_layers"])
+                                     solve_meta["source_layers"], solve_meta["load_layers"], order)
         agreement = dict(solve_agreement(rows, flow), n_multi=n_multi)
+        if order is not None:
+            via_resistance = via_resistance_per_cut(os.path.join(directory, VIA_FLOW), geometry["vias"], order)
     sources = parse_sources(sources_path, meta["dbu"]) if os.path.exists(sources_path) else None
+    limits = parse_current_limits(lef_path)
+    cut_ohm = meta.get("cut_resistance_ohm")
+    resistance_source, setrc_match = "PDNSim's exported circuit" if via_resistance else None, None
+    if cut_ohm:
+        setrc_path = os.path.join(os.path.dirname(os.path.dirname(meta["tech_lef"])), "setRC.tcl")
+        setrc_match = setrc_matches(os.path.join(flow_dir, setrc_path), cut_ohm)
+        if not via_resistance and limits:
+            via_resistance = database_via_resistance(cut_ohm, geometry["vias"], limits["cut_between"], layer_order(lef_path))
+            resistance_source = "the design database"
     return {
         "meta": meta, "geometry": geometry, "thickness": thickness, "segments": built["segments"],
         "pin_connections": pins, "unmatched": built["unmatched"], "grid_rows": built["grid_rows"],
@@ -551,9 +710,14 @@ def load_design(directory: str, flow_dir: str = ".") -> dict:
         "sources": sources, "bump_sites": interval_site_check(meta, geometry, rows, sources),
         "ir_summary": parse_ir_summary(ir_path),
         "pin_stats": {"count": len(pins), "sum_a": pin_sum, "max_a": max((r["current_a"] for r in pins), default=0.0),
-                      "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == PIN_LAYER), default=0.0)},
+                      "max_pin_layer_a": max((r["current_a"] for r in pins if r["layer0"] == pin_layer), default=0.0)},
         "via_match": {
             "n_via_rows": len(via_rows), "matched_current_share": via_matched / via_total if via_total else 1.0,
             "duplicate_rows": len(built["duplicate_via_rows"]),
+            **({} if order is None else {"offset_rows": built["offset_via_rows"]}),
         },
+        "limits": limits, "pin_layer": pin_layer, "via_resistance": via_resistance,
+        "via_resistance_source": resistance_source, "setrc_match": setrc_match,
+        "layer_order": layer_order(lef_path) if limits else None,
+        "library_temperature_c": library_temperature_c(os.path.join(directory, "run.tcl")),
     }

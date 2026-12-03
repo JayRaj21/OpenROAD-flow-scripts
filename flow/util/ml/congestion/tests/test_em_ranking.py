@@ -14,7 +14,9 @@ sys.dont_write_bytecode = True
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(_HERE, "..", "reliability"))
 
+import em_compare  # noqa: E402
 import em_core  # noqa: E402
+import em_overview  # noqa: E402
 import em_ranking  # noqa: E402
 import em_solve  # noqa: E402
 import extract_em_segments  # noqa: E402
@@ -2286,6 +2288,551 @@ class TestSourcesAndSummary(unittest.TestCase):
     def test_ir_summary_is_none_when_the_file_or_a_line_is_missing(self):
         self.assertIsNone(em_core.parse_ir_summary(os.path.join(self.tmp.name, "none.txt")))
         self.assertIsNone(em_core.parse_ir_summary(self._write("short.txt", "Worstcase IR drop: 1.12e-02 V\n")))
+
+
+SKY_LEF = os.path.join(FLOW_DIR, "platforms", "sky130hd", "lef", "sky130_fd_sc_hd.tlef")
+NANGATE_LEF = os.path.join(FLOW_DIR, "platforms", "nangate45", "lef", "NangateOpenCellLibrary.tech.lef")
+SKY_ORDER = {"li1": 0, "met1": 1, "met2": 2, "met3": 3, "met4": 4, "met5": 5}
+SKY_THICKNESS = {"met1": 0.35, "met2": 0.35}
+SKY_RAIL = ["met1", 0.0, 4.76, 10.0, 5.24]
+
+
+def sky_via(x=5.0, y=5.0, n_cuts=4, cut_um=0.15):
+    return {"name": "v", "x": x, "y": y, "n_cuts": n_cuts, "cut_area_um2": n_cuts * cut_um**2, "metals": ["met1", "met2"]}
+
+
+def sky_design(wire_a=1e-4, via_a=1e-4, via=None):
+    geo = geometry([SKY_RAIL], [via or sky_via()])
+    rows = [row("met1", 1.0, 5.0, "met1", 2.0, 5.0, wire_a), row("met1", 5.0, 5.0, "met2", 5.0, 5.0, via_a)]
+    built = em_core.build_segments(rows, geo, SKY_THICKNESS, order=SKY_ORDER)
+    return dict(synthetic_design(), geometry=geo, segments=built["segments"], grid_rows=built["grid_rows"], total_current_a=1e-2,
+                meta={"design": "sky130hd/gcd", "tag": "base", "net": "VDD", "tech_lef": "x.tlef", "supply_voltage": 1.8,
+                      "stub_liberty": {"masters": ["fill_1", "tap_1"], "instances": 7}},
+                limits=em_core.parse_current_limits(SKY_LEF), pin_layer="met1", via_resistance={"met1-met2": [4.5, 4.5]},
+                via_resistance_source="the design database", setrc_match=True, layer_order=SKY_ORDER, library_temperature_c=25.0,
+                conservation=[{"pair": "met1-met2", "sum_a": 1e-2, "ratio": 1.0}])
+
+
+def usage_of(design, kind):
+    return next(p for p in em_ranking.limit_usage(design)["per_layer"] if p["kind"] == kind)
+
+
+class TestCurrentLimits(unittest.TestCase):
+    def _lef(self, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "t.lef")
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def test_the_sky130hd_technology_file_parses_to_these_limits(self):
+        self.assertEqual(em_core.parse_current_limits(SKY_LEF), {
+            "wire_ma_per_um": {"met1": 2.8, "met2": 2.8, "met3": 6.8, "met4": 6.8, "met5": 10.17},
+            "via_ma_per_cut": {"mcon": 0.36, "via": 0.29, "via2": 0.48, "via3": 0.48, "via4": 2.49},
+            "cut_between": {("li1", "met1"): "mcon", ("met1", "met2"): "via", ("met2", "met3"): "via2", ("met3", "met4"): "via3",
+                            ("met4", "met5"): "via4"},
+            "cut_width_um": {"mcon": 0.17, "via": 0.15, "via2": 0.2, "via3": 0.2, "via4": 0.8},
+            "temperature_c": 90.0,
+        })
+
+    def test_a_technology_file_without_limits_gives_an_empty_dict(self):
+        self.assertEqual(em_core.parse_current_limits(NANGATE_LEF), {})
+
+    def test_wrong_unit_comment_temperature_or_table_form_raises(self):
+        block = "LAYER m1\n  TYPE ROUTING ;\n  {line}\nEND m1\n"
+        good = "DCCURRENTDENSITY AVERAGE 2.8 ; # mA/um Iavg_max at Tj = 90oC"
+        self.assertEqual(em_core.parse_current_limits(self._lef(block.format(line=good)))["wire_ma_per_um"], {"m1": 2.8})
+        for line, words in ((good.replace("mA/um", "mA per via"), "mA/um"), (good.replace("at Tj = 90oC", ""), "Tj"),
+                            ("DCCURRENTDENSITY AVERAGE 2.8 ;", "Tj"), ("DCCURRENTDENSITY AVERAGE", "not a single value")):
+            with self.assertRaises(ValueError) as cm:
+                em_core.parse_current_limits(self._lef(block.format(line=line)))
+            self.assertIn(words, str(cm.exception))
+        cut = "LAYER c\n  TYPE CUT ;\n  WIDTH 0.1 ;\n  DCCURRENTDENSITY AVERAGE 1 ; # mA/um at Tj = 90oC\nEND c\n"
+        with self.assertRaises(ValueError):
+            em_core.parse_current_limits(self._lef(cut))
+        two = block.format(line=good) + block.format(line=good.replace("90oC", "110oC")).replace("m1", "m2")
+        with self.assertRaises(ValueError) as cm:
+            em_core.parse_current_limits(self._lef(two))
+        self.assertIn("different temperatures", str(cm.exception))
+
+    def test_a_met1_wire_at_its_limit_is_not_over_and_just_above_it_is(self):
+        at = usage_of(sky_design(wire_a=1.344e-3), "wire")
+        self.assertEqual((at["max_usage"], at["n_over"], at["n_near"], at["limit"], at["unit"]), (1.0, 0, 1, 2.8, "mA/um"))
+        above = usage_of(sky_design(wire_a=1.3441e-3), "wire")
+        self.assertEqual((above["n_over"], above["n_near"]), (1, 0))
+        half = usage_of(sky_design(wire_a=0.672e-3), "wire")
+        self.assertEqual((half["max_usage"], half["n_near"]), (0.5, 1))
+
+    def test_a_via_limit_is_per_cut(self):
+        via = usage_of(sky_design(via_a=1.16e-3), "via")
+        self.assertEqual((via["layer"], via["max_usage"], via["n_over"], via["limit"], via["unit"]),
+                         ("via", 1.0, 0, 0.29, "mA per cut"))
+
+    def test_a_cut_of_another_size_is_undefined_and_not_scaled(self):
+        lim = em_ranking.limit_usage(sky_design(via=sky_via(cut_um=0.2)))
+        self.assertEqual([p["kind"] for p in lim["per_layer"]], ["wire"])
+        self.assertEqual([u["id"] for u in lim["undefined"]], ["v0"])
+        self.assertIn("not the minimum size", lim["undefined"][0]["reason"])
+
+    def test_top_units_carry_their_place_in_the_current_density_ranking(self):
+        top = em_ranking.limit_usage(sky_design(wire_a=1.344e-3))["top"]
+        self.assertEqual([(u["id"], u["kind"], u["j_rank"]) for u in top], [("w0", "wire", 1), ("v0", "via", 1)])
+        self.assertEqual((round(top[0]["width_um"], 6), top[1]["n_cuts"]), (0.48, 4))
+
+    def test_without_limits_there_is_no_comparison_and_no_key(self):
+        self.assertIsNone(em_ranking.limit_usage(dict(sky_design(), limits={})))
+        for design in (synthetic_design(), dict(synthetic_design(), limits={})):
+            result = em_ranking.rank(design, np.zeros((64, 64)))
+            self.assertNotIn("limits", result)
+            self.assertNotIn("Comparison with the technology", em_ranking.build_html(result))
+        real = em_core.load_design(GCD_DIR, FLOW_DIR)
+        self.assertEqual((real["limits"], real["pin_layer"]), ({}, "metal1"))
+        self.assertNotIn("offset_rows", real["via_match"])
+        self.assertNotIn("limits", em_ranking.rank(real, np.zeros((64, 64))))
+
+    def test_the_page_says_nothing_about_nangate45_or_pin_rows_it_does_not_have(self):
+        design = sky_design()
+        design["meta"] = dict(design["meta"], design="sky130hd/ibex")
+        result = em_ranking.rank(design, np.zeros((64, 64)))
+        json.dumps({k: v for k, v in result.items() if not k.startswith("_")}, allow_nan=False)
+        text = em_ranking.build_html(result)
+        for words in ("metal1", "reviewer", "111%", "nangate", "Pin connection</dt>", "lowest metal layer", "not against a limit",
+                      "No allowed-current limits", "short links inside cell", "of rows"):
+            self.assertNotIn(words, text)
+        for words in ("Comparison with the technology", "No grid wire or via listed in em.rpt exceeds its limit",
+                      "does not show the design is safe", "not signoff and gives no lifetime", "edge cuts carry more",
+                      "li1 has no limit", "does not list the links from the grid to the cells",
+                      "Cells with no power data were given zero power for the circuit export", "7 instances of fill_1, tap_1",
+                      "checked during development (byte comparison with a plain run", "not by this run",
+                      "No setRC file was sourced", "equal those in the platform", "Per cut, from the design database: met1-met2 4.5 ohm",
+                      "look low to us and were not verified"):
+            self.assertIn(words, text)
+        checks = {c["id"]: c for c in result["checks"]}
+        self.assertEqual((checks["A1b"]["passed"], em_ranking._status(checks["A1b"])), (None, "not computed"))
+
+    def test_an_exceeded_limit_is_counted_and_the_nothing_over_sentence_is_gone(self):
+        result = em_ranking.rank(sky_design(wire_a=2e-3), np.zeros((64, 64)))
+        verdict = em_ranking.limit_headline(result)
+        self.assertIn("1 of 2 compared grid wires and vias exceed their limit", verdict)
+        self.assertNotIn("No grid wire or via", verdict)
+
+    def test_ground_total_note_uses_the_platform_voltage(self):
+        self.assertIn("power / 1.8 V", em_ranking._ground_total_note({"design": {"net_type": "ground"}, "_supply_voltage": 1.8}))
+
+
+class TestOffsetViaRows(unittest.TestCase):
+    OFFSET = row("met1", 5.0, 2.0, "met2", 3.0, 5.0, 1e-5)
+
+    def _build(self, rows, vias, order=SKY_ORDER):
+        return em_core.build_segments(rows, geometry(vias=vias), SKY_THICKNESS, order=order)
+
+    def test_a_row_moved_off_its_via_matches_at_lower_x_and_upper_y(self):
+        for r in (self.OFFSET, row("met2", 3.0, 5.0, "met1", 5.0, 2.0, 1e-5)):
+            out = self._build([r], [sky_via()])
+            self.assertEqual(([s["unit"] for s in out["segments"]], out["offset_via_rows"], out["unmatched"]), (["v0"], 1, []))
+        self.assertEqual(len(self._build([self.OFFSET], [sky_via()], order=None)["unmatched"]), 1)
+        swapped = row("met1", 3.0, 5.0, "met2", 5.0, 2.0, 1e-5)
+        self.assertEqual(len(self._build([swapped], [sky_via()])["unmatched"]), 1)
+
+    def test_the_offset_rule_uses_the_same_tolerance(self):
+        inside = self._build([self.OFFSET], [sky_via(x=5.29)])
+        self.assertEqual(inside["offset_via_rows"], 1)
+        outside = self._build([self.OFFSET], [sky_via(x=5.31)])
+        self.assertEqual((outside["offset_via_rows"], len(outside["unmatched"])), (0, 1))
+
+    def test_a_normal_match_is_never_overridden(self):
+        out = self._build([self.OFFSET], [sky_via(), sky_via(x=3.0)])
+        self.assertEqual(([s["unit"] for s in out["segments"]], out["offset_via_rows"]), (["v1"], 0))
+        normal = row("met1", 5.0, 5.0, "met2", 5.0, 5.0, 3e-5)
+        out = self._build([self.OFFSET, normal], [sky_via()])
+        self.assertEqual([s["current_a"] for s in out["segments"]], [3e-5])
+        self.assertEqual((len(out["duplicate_via_rows"]), out["offset_via_rows"]), (1, 0))
+
+
+class TestSkyLayerOrder(unittest.TestCase):
+    def test_the_order_comes_from_the_technology_file(self):
+        self.assertEqual(em_core.layer_order(SKY_LEF), SKY_ORDER)
+
+    def test_li1_is_below_met1_when_judging_a_layer_pair(self):
+        rows = [row("li1", 1.0, 1.0, "met1", 1.0, 1.0, 1e-3)]
+
+        def applicable(sources, loads):
+            out = em_core.signed_conservation(rows, {}, 1e-3, 1e-12, "power", "draw", sources, loads, SKY_ORDER)
+            return out[0]["applicable"]
+
+        self.assertTrue(applicable(["met5"], ["li1"]))
+        self.assertTrue(applicable(["met1"], ["li1"]))
+        self.assertFalse(applicable(["met5"], ["met1"]))
+
+    def test_load_design_uses_the_pin_layer_order_limits_and_via_resistance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def write(name, text):
+                with open(os.path.join(tmp, name), "w") as f:
+                    f.write(text)
+
+            write("em.rpt", "Node0 Layer,Node0 X location,Node0 Y location,Node1 Layer,Node1 X location,Node1 Y location,Current\n"
+                  "met1,5.0,2.0,met2,3.0,5.0,1e-3\nli1,1.0,1.0,met1,1.0,1.0,1e-3\n")
+            write("ir_report.txt", "Total power      : 1.80e-03 W\nSupply voltage   : 1.80e+00 V\n")
+            write("meta.json", json.dumps({"design": "sky130hd/t", "tag": "base", "net": "VDD", "tech_lef": SKY_LEF, "dbu": 1000,
+                                           "pin_layer": "met1"}))
+            write("geometry.json", json.dumps(geometry(vias=[sky_via()])))
+            write("via_flow.csv", "layer0,x0,y0,layer1,x1,y1,down_a,r_ohm\nmet1,5.0000,2.0000,met2,3.0000,5.0000,1e-3,1.125\n"
+                  "li1,1.0000,1.0000,met1,1.0000,1.0000,1e-3,0.001\n")
+            write("solve.json", json.dumps({"load_polarity": "draw", "source_layers": ["met5"], "load_layers": ["met1"],
+                                            "load_sum_a": 1e-3}))
+            design = em_core.load_design(tmp, ".")
+        self.assertEqual((design["pin_layer"], design["via_match"]["offset_rows"]), ("met1", 1))
+        self.assertEqual(design["via_resistance"], {"met1-met2": [4.5, 4.5]})
+        self.assertEqual(design["limits"]["temperature_c"], 90.0)
+        self.assertEqual({p["pair"]: p["applicable"] for p in design["signed_conservation"]},
+                         {"li1-met1": False, "met1-met2": True})
+
+
+class TestSkyExtraction(unittest.TestCase):
+    setUp = TestExtractErrors.setUp
+    STUB = {"masters": ["fill_1"], "instances": 3}
+    CUTS = {"via": 4.5}
+    SIGNS = {"positive": 90, "negative": 2, "zero": 0}
+    NEGATIVE = "ValueError: the netlist's loads are absent, all zero or of both signs, so their polarity is not defined"
+
+    def _run(self, platform, ir_text="", written=extract_em_segments.SOLVE_FILES, solve_log="", returncode=0):
+        results = os.path.join(self.tmp.name, "results", platform, "gcd", "base")
+        os.makedirs(results, exist_ok=True)
+        for name in ("6_final.odb", "6_final.sdc"):
+            open(os.path.join(results, name), "w").close()
+
+        def fake_run(cmd, **kwargs):
+            self.script = cmd[-1]
+            for name in ("em.rpt", "geometry.json", *written):
+                open(os.path.join(self.out, name), "w").close()
+            stub = json.dumps(dict(self.STUB, cut_resistance_ohm=self.CUTS))
+            for name, text in (("ir_report.txt", ir_text), ("solve.log", solve_log), ("stub.json", stub),
+                               ("load_signs.json", json.dumps(self.SIGNS))):
+                with open(os.path.join(self.out, name), "w") as f:
+                    f.write(text)
+            return subprocess.CompletedProcess(cmd, returncode, "", "")
+
+        with mock.patch.object(extract_em_segments.subprocess, "run", side_effect=fake_run):
+            extract_em_segments.run_design(f"{platform}/gcd", "base", "VDD", self.out)
+
+    def _read(self, name):
+        with open(os.path.join(self.out, name)) as f:
+            return f.read()
+
+    def _meta(self):
+        return json.loads(self._read("meta.json"))
+
+    def test_one_run_reads_the_stub_after_the_platform_library(self):
+        self._run("sky130hd")
+        tcl = self._read("run.tcl")
+        self.assertIn("read_liberty /plat/lib/sky130_fd_sc_hd__tt_025C_1v80.lib\nread_liberty /out/stub.lib\nread_db", tcl)
+        self.assertLess(tcl.index("analyze_power_grid"), tcl.index("catch {write_pg_spice -net VDD /tmp/pg.sp}"))
+        self.assertEqual(tcl.count("analyze_power_grid"), 1)
+        for words in ("dbInst_destroy", "setRC"):
+            self.assertNotIn(words, tcl)
+        self.assertLess(self.script.index("--stub"), self.script.index("/out/run.tcl"))
+        meta = self._meta()
+        self.assertEqual((meta["pin_layer"], meta["stub_liberty"], meta["solve"], meta["voltage"], meta["dbu"]),
+                         ("met1", self.STUB, "pg_spice", 1.8, 1000))
+        self.assertEqual(meta["cut_resistance_ohm"], self.CUTS)
+        for key in ("solve_failure", "load_signs"):
+            self.assertNotIn(key, meta)
+        self.assertLess(self.script.index("--load-signs"), self.script.index("/code/em_solve.py"))
+
+    def test_a_failed_solve_finishes_records_why_and_keeps_no_circuit_files(self):
+        self._run("sky130hd", written=("sources.txt", "via_flow.csv"), solve_log="Traceback\n" + self.NEGATIVE + "\n")
+        meta = self._meta()
+        self.assertIsNone(meta["solve"])
+        self.assertIn(self.NEGATIVE, meta["solve_failure"])
+        self.assertIn("solve.json", meta["solve_failure"])
+        self.assertEqual(meta["load_signs"], self.SIGNS)
+        for name in extract_em_segments.SOLVE_FILES:
+            self.assertFalse(os.path.exists(os.path.join(self.out, name)), name)
+
+    def test_a_failed_export_is_recorded_even_if_files_are_there(self):
+        self._run("sky130hd", ir_text="[em] circuit export failed: map::at\n")
+        self.assertEqual(self._meta()["solve_failure"], "PDNSim's circuit export (write_pg_spice) failed: map::at")
+        self.assertFalse(os.path.exists(os.path.join(self.out, "sources.txt")))
+
+    def test_a_failed_openroad_run_is_still_fatal(self):
+        with self.assertRaises(SystemExit):
+            self._run("sky130hd", returncode=1)
+        self.assertFalse(os.path.exists(os.path.join(self.out, "meta.json")))
+
+    def test_nangate45_keeps_its_script_meta_keys_and_fatal_solve_failure(self):
+        self._run("nangate45")
+        with open(os.path.join(GCD_DIR, "run.tcl")) as f:
+            self.assertEqual(self._read("run.tcl"), f.read())
+        for words in ("--stub", "--load-signs", "true;", "circuit export failed"):
+            self.assertNotIn(words, self.script)
+        self.assertTrue(self.script.endswith("> /out/ir_report.txt 2>&1 && grep '^V' /tmp/pg.sp > /out/sources.txt && python3 "
+                                             "/code/em_solve.py --netlist /tmp/pg.sp --dbu 2000 --out-dir /out > /out/solve.log 2>&1"))
+        with open(os.path.join(GCD_DIR, "meta.json")) as f:
+            self.assertEqual(set(self._meta()), set(json.load(f)))
+        os.remove(os.path.join(self.out, "meta.json"))
+        for written, returncode in ((("sources.txt",), 0), (extract_em_segments.SOLVE_FILES, 1)):
+            with self.assertRaises(SystemExit) as cm:
+                self._run("nangate45", written=written, solve_log=self.NEGATIVE, returncode=returncode)
+            self.assertIn("Extraction failed", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(self.out, "meta.json")))
+
+
+PG_LIB = """library ("platform") {
+    voltage_unit : "1V";
+    voltage_map("VPWR", 1.8);
+    cell ("known_1") {
+        pg_pin ("VGND") {
+            pg_type : "primary_ground";
+            voltage_name : "VGND";
+        }
+        pg_pin ("VPWR") {
+            pg_type : "primary_power";
+            related_bias_pin : "VNB";
+            voltage_name : "VPWR";
+        }
+    }
+}
+"""
+
+
+class TestStubLiberty(unittest.TestCase):
+    MASTERS = {"tap_1": [("VPWR", "POWER", "INOUT"), ("VGND", "GROUND", "INOUT"), ("A", "SIGNAL", "INPUT")]}
+
+    def test_header_pins_and_zero_leakage_come_out(self):
+        text = extract_em_segments.stub_liberty(PG_LIB, self.MASTERS)
+        self.assertTrue(text.startswith('library ("em_zero_power_stub") {\n    voltage_unit : "1V";'))
+        for words in ('cell ("tap_1")', "cell_leakage_power : 0.0;", 'pg_type : "primary_power";', 'pg_pin ("VGND")',
+                      'pin ("A") { direction : "input"; }'):
+            self.assertIn(words, text)
+        for words in ("known_1", "related_bias_pin", "internal_power", "leakage_power ()"):
+            self.assertNotIn(words, text)
+        self.assertEqual(text.count("{"), text.count("}"))
+
+    def test_a_power_pin_the_platform_library_does_not_describe_raises(self):
+        with self.assertRaises(ValueError):
+            extract_em_segments.stub_liberty(PG_LIB, {"m": [("VDDX", "POWER", "INOUT")]})
+
+    def test_no_missing_cells_gives_a_library_without_cells(self):
+        self.assertNotIn("cell (", extract_em_segments.stub_liberty(PG_LIB, {}))
+
+    def test_only_cells_without_a_liberty_entry_are_stubbed_and_their_instances_counted(self):
+        def master(name):
+            term = mock.Mock(**{"getName.return_value": "VPWR", "getSigType.return_value": "POWER",
+                                "getIoType.return_value": "INOUT"})
+            return mock.Mock(**{"getName.return_value": name, "getMTerms.return_value": [term]})
+
+        insts = [mock.Mock(**{"getMaster.return_value": master(n)}) for n in ("tap_1", "known_1", "tap_1")]
+        odb = mock.MagicMock()
+        odb.dbDatabase.create.return_value.getChip.return_value.getBlock.return_value.getInsts.return_value = insts
+        layers = [mock.Mock(**{"getName.return_value": name, "getType.return_value": kind, "getResistance.return_value": ohm})
+                  for name, kind, ohm in (("met1", "ROUTING", 0.125), ("via", "CUT", 4.5))]
+        odb.dbDatabase.create.return_value.getTech.return_value.getLayers.return_value = layers
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {"odb": odb}):
+            lib, out, summary = (os.path.join(tmp, name) for name in ("p.lib", "stub.lib", "stub.json"))
+            with open(lib, "w") as f:
+                f.write(PG_LIB)
+            extract_em_segments.write_stub("x.odb", lib, out, summary)
+            with open(out) as f:
+                text = f.read()
+            self.assertEqual(em_core.read_json(summary), {"masters": ["tap_1"], "instances": 2, "cut_resistance_ohm": {"via": 4.5}})
+        self.assertEqual(extract_em_segments.LIBERTY_CELL.findall(text), ["tap_1"])
+
+
+class TestNoSolve(unittest.TestCase):
+    REASON = "the circuit solve wrote no solve.json: ValueError: loads of both signs"
+    SIGNS = {"positive": 90, "negative": 2, "zero": 0}
+
+    def _result(self, signs=SIGNS, name="sky130hd/gcd", ratio=1.0):
+        design = sky_design()
+        design["meta"] = dict(design["meta"], design=name, solve_failure=self.REASON, load_signs=signs)
+        # even with a solve that would pass, a recorded failure must win
+        design.update(signed_conservation=[_pair("met1-met2")], solve_meta=_solve(1e-2, sources=("met5",), loads=("li1",)),
+                      solve_agreement={"worst_rel": 0.0, "n_unmatched": 0, "floor_a": 1e-7}, via_resistance=None,
+                      conservation=[{"pair": "met1-met2", "sum_a": ratio * 1e-2, "ratio": ratio}])
+        return em_ranking.rank(design, np.zeros((64, 64)))
+
+    def _a2(self, result):
+        return {c["id"]: c for c in result["checks"]}["A2"]
+
+    def test_a2_is_not_computed_in_plain_words_and_nothing_reads_it_as_a_pass(self):
+        result = self._result()
+        checks = {c["id"]: c for c in result["checks"]}
+        a2 = checks["A2"]
+        self.assertEqual((a2["passed"], a2["status"], em_ranking._status(a2)), (None, "not computed", "not computed"))
+        self.assertTrue(a2["detail"].startswith(
+            "Not computed: the circuit has a few loads with negative current as well as positive, so the solve that gives current "
+            "directions refuses it (the guard is unchanged). 2 of 92 loads are negative."))
+        self.assertIn("For information only: via currents added without sign equal the supply current (0.01 A) for each layer pair. "
+                      "This is what balance would give if no via carried current backwards, but without directions that is not shown.",
+                      a2["detail"])
+        for words in ("ValueError", "pass", "antenna"):
+            self.assertNotIn(words, a2["detail"])
+        self.assertEqual(checks["A2u"]["status"], "info")
+        self.assertNotIn("excess", checks["A2u"]["detail"])
+        self.assertEqual(em_compare._check_status(a2), "not computed")
+        self.assertEqual(em_overview.check_status(a2), "not computed")
+        text = em_ranking.build_html(result)
+        section = text[text.index("Comparison with the technology"):]
+        self.assertIn("<strong>The balance check was not run for this design</strong>", section)
+        for words in ("ValueError", "A2 reports the tool", "was not computed: Not computed"):
+            self.assertNotIn(words, text)
+        self.assertIn("Per-cut via resistances are not available in this folder.", text)
+
+    def test_the_reviewer_findings_appear_only_on_the_designs_they_were_made_on(self):
+        self.assertIn("antenna-diode cells", self._a2(self._result(name="sky130hd/aes"))["detail"])
+        for name, rerun, antenna in (("sky130hd/aes", True, True), ("sky130hd/gcd", True, False), ("sky130hd/ibex", False, False)):
+            text = em_ranking.build_html(self._result(name=name))
+            self.assertEqual(("59.4% to 56.9% on gcd" in text, "antenna-diode" in text), (rerun, antenna), name)
+
+    def test_other_failures_and_unequal_sums_are_not_described_as_the_known_case(self):
+        detail = self._a2(self._result(signs=None, ratio=1.2))["detail"]
+        self.assertIn("failed for this run; the reason is recorded in meta.json", detail)
+        self.assertIn("added without sign, over the supply current: met1-met2 1.2000.", detail)
+        self.assertNotIn("negative current", detail)
+
+    def test_compare_does_not_ask_to_re_extract_a_recorded_failure(self):
+        checks = self._result()["checks"]
+        with tempfile.TemporaryDirectory() as tmp:
+            recorded = em_compare._a2_remedy(tmp, checks, {"solve_failure": self.REASON})
+            self.assertEqual(recorded, "extraction recorded why there is no circuit solve; see meta.json")
+            self.assertIn("re-run extraction", em_compare._a2_remedy(tmp, checks, {}))
+
+    def test_a_run_with_a_solve_has_no_balance_warning(self):
+        design = sky_design()
+        design.update(signed_conservation=[_pair("met1-met2")], solve_meta=_solve(1e-2, sources=("met5",), loads=("li1",)),
+                      solve_agreement={"worst_rel": 0.0, "n_unmatched": 0, "floor_a": 1e-7})
+        result = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertTrue(self._a2(result)["passed"])
+        self.assertNotIn("balance check was not run", em_ranking.build_html(result))
+
+    def test_the_supply_sentence_claims_no_counted_points_without_sources(self):
+        pins = {"pins": [{"name": "VDD", "n_shapes": 2, "n_top_shapes": 2}], "n_top_wires": 2, "n_top_wires_overlapped": 2}
+        for dead, name in ((True, "met5"), (False, "met5")):
+            result = _result(grid_rows={name: {"total": 3, "nonzero": 0 if dead else 3}}, supply_pins=pins, name="sky130hd/gcd")
+            result["_pin_layer"] = "met1"
+            result["assumptions"]["top_layer"] = name
+            text = em_ranking.supply_sentence(result)
+            self.assertNotIn("were supply points", text)
+            self.assertNotIn("counted from", text)
+            self.assertNotIn("has no shapes", text)
+        self.assertIn("not identified from the files", text)
+
+
+def supplied_from_the_top(**kwargs):
+    """A sky design whose met5 strap is covered by the net's pin and carries no current."""
+    design = sky_design(**kwargs)
+    strap = ["met5", 0.0, 15.0, 10.0, 16.6]
+    design["geometry"] = dict(design["geometry"], wires=design["geometry"]["wires"] + [strap],
+                              pins=[{"name": "VDD", "shapes": [strap]}])
+    design["grid_rows"] = dict(design["grid_rows"], met5={"total": 4, "nonzero": 0})
+    return design
+
+
+class TestLimitConditions(unittest.TestCase):
+    def _result(self, **kwargs):
+        return em_ranking.rank(supplied_from_the_top(**kwargs), np.zeros((64, 64)))
+
+    def test_a_hotter_limit_is_lower(self):
+        for ea in em_ranking.EA_LIST:
+            for n in em_ranking.N_LIST:
+                self.assertEqual(em_ranking._derate_factor(90, 90, ea, n), 1)
+                self.assertLess(em_ranking._derate_factor(105, 90, ea, n), 1)
+                self.assertLess(em_ranking._derate_factor(125, 90, ea, n), em_ranking._derate_factor(105, 90, ea, n))
+        self.assertAlmostEqual(em_ranking._derate_factor(105, 90, 0.7, 2), 0.6417, places=3)
+        self.assertAlmostEqual(em_ranking._derate_factor(105, 90, 1.1, 1), 0.2481, places=3)
+
+    def test_the_derated_range_and_the_number_of_combinations_over(self):
+        at_105, at_125 = em_ranking.limit_usage(supplied_from_the_top(wire_a=0.5 * 1.344e-3))["derated"]
+        self.assertEqual((at_105["t_c"], at_105["n_combinations"], at_125["t_c"]), (105, 6, 125))
+        self.assertAlmostEqual(at_105["lowest"], 0.5 / 0.6417, places=3)
+        self.assertAlmostEqual(at_105["highest"], 0.5 / 0.2481, places=2)
+        self.assertEqual(at_105["n_over"], sum(0.5 / em_ranking._derate_factor(105, 90, ea, n) > 1
+                                               for ea in em_ranking.EA_LIST for n in em_ranking.N_LIST))
+        self.assertTrue(0 < at_105["n_over"] < 6)
+
+    def test_the_per_array_reading_does_not_multiply_by_the_cuts(self):
+        array = em_ranking.limit_usage(supplied_from_the_top(via_a=0.58e-3))["per_array"]
+        self.assertEqual((array["n_over"], array["max_usage"], array["worst_id"]), (1, 2.0, "v0"))
+        self.assertEqual(em_ranking.limit_usage(supplied_from_the_top(via_a=0.29e-3))["per_array"]["n_over"], 0)
+
+    def test_layers_with_nothing_compared_are_listed_with_the_reason(self):
+        lim = em_ranking.limit_usage(supplied_from_the_top())
+        found = {(n["kind"], n["layer"]): n["reason"] for n in lim["not_compared"]}
+        self.assertEqual(found[("wire", "met5")], "no current along it, because every node on it is a supply point")
+        self.assertEqual(found[("wire", "li1")], "the technology file gives no limit for it")
+        self.assertIn(("via", "mcon"), found)
+        self.assertNotIn(("wire", "met1"), found)
+        text = em_ranking.build_html(self._result())
+        for words in ("<td>met5</td><td>wire</td><td colspan='6'>not compared: no current along it",
+                      "<td>li1</td><td>wire</td><td colspan='6'>not compared"):
+            self.assertIn(words, text)
+
+    def test_the_conditions_sit_with_the_headline(self):
+        result = self._result(wire_a=0.5 * 1.344e-3, via_a=0.58e-3)
+        headline = em_ranking.limit_headline(result)
+        self.assertTrue(headline.startswith("Under PDNSim's supply model, reading via limits per cut, at the limit temperature of "
+                                            "90 °C, the largest usage is 50% ("))
+        temperature, array, supply, activity = em_ranking.limit_conditions(result)
+        for words in ("Tj = 90 °C", "no derating is applied", "library at 25 °C", "assumes 105 °C and above",
+                      "ESTIMATE, not part of the technology file", "at 105 °C", "at 125 °C", "of 6 combinations"):
+            self.assertIn(words, temperature)
+        for words in ("'mA per via'", "1 via would be over the limit", "200% (v0)"):
+            self.assertIn(words, array)
+        self.assertIn("met5 is not compared, and neither is how current reaches it", supply)
+        self.assertIn("rise 2 times", activity)
+        text = em_ranking.build_html(result)
+        card = text[text.index("<div class='card'><p>Under PDNSim"):]
+        card = card[:card.index("</div>")]
+        self.assertIn("This changes if:", card)
+        self.assertEqual(card.count("<li>"), 4)
+
+    def test_a_via_matched_by_the_offset_rule_is_marked_and_named_when_it_is_the_worst(self):
+        design = sky_design(via_a=1e-3)
+        offset = row("met1", 5.0, 2.0, "met2", 3.0, 5.0, 1e-3)
+        built = em_core.build_segments([offset], design["geometry"], SKY_THICKNESS, order=SKY_ORDER)
+        design["segments"] = built["segments"]
+        result = em_ranking.rank(design, np.zeros((64, 64)))
+        self.assertTrue(result["limits"]["top"][0]["offset_match"])
+        self.assertIn("This via was matched by the offset rule", em_ranking.limit_headline(result))
+        self.assertIn("<td>yes</td></tr>", em_ranking.build_html(result))
+        normal = em_ranking.rank(sky_design(via_a=1e-3), np.zeros((64, 64)))
+        self.assertFalse(normal["limits"]["top"][0]["offset_match"])
+        self.assertNotIn("offset rule", em_ranking.limit_headline(normal))
+
+    def test_cut_layers_are_looked_up_in_the_technology_file_order_not_by_name(self):
+        design = sky_design()
+        design["geometry"]["vias"][0]["metals"] = ["alpha", "zeta"]
+        design["layer_order"] = {"zeta": 0, "alpha": 1}
+        limits = dict(design["limits"], cut_between={("zeta", "alpha"): "via"})
+        via = next(s for s in design["segments"] if s["kind"] == "via")
+        self.assertEqual(em_ranking._piece_usage(design, limits, via)[0], "via")
+
+    def test_library_temperature_and_setrc_values_are_read_from_the_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "f")
+            for text, expected in (("read_liberty /plat/lib/x__tt_025C_1v80.lib\n", 25.0),
+                                   ("read_liberty /plat/lib/x__ff_n40C_1v95.lib\n", -40.0), ("read_liberty /plat/typical.lib\n", None)):
+                with open(path, "w") as f:
+                    f.write(text)
+                self.assertEqual(em_core.library_temperature_c(path), expected)
+            with open(path, "w") as f:
+                f.write("set_layer_rc -layer met1 -resistance 1\nset_layer_rc -via via -resistance 4.5E-3\n")
+            self.assertTrue(em_core.setrc_matches(path, {"via": 4.5, "mcon": 9.0}))
+            self.assertFalse(em_core.setrc_matches(path, {"via": 4.6}))
+            self.assertIsNone(em_core.setrc_matches(path + "x", {"via": 4.5}))
+        self.assertEqual(em_core.database_via_resistance({"via": 4.5}, [sky_via()], {("met1", "met2"): "via"}, SKY_ORDER),
+                         {"met1-met2": [4.5, 4.5]})
+
+
+class TestLoadSigns(unittest.TestCase):
+    def test_loads_are_counted_by_sign(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            netlist, out = os.path.join(tmp, "pg.sp"), os.path.join(tmp, "s.json")
+            with open(netlist, "w") as f:
+                f.write("I0 a 0 DC 1e-3\nI1 b 0 DC -1e-9\nI2 c 0 DC 0\n")
+            extract_em_segments.write_load_signs(netlist, out)
+            self.assertEqual(em_core.read_json(out), {"positive": 1, "negative": 1, "zero": 1})
 
 
 @unittest.skipUnless(os.path.isdir(GCD_DIR), "gcd EM data not present")
