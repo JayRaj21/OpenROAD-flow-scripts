@@ -95,6 +95,22 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 — Standalone PDF summary, and a correction to the IR-drop count
+
+New `report_pdf.py` writes `experiments/report/research_summary.pdf` (9 pages,
+matplotlib only; no name unless `--author`). Independently fact-checked once:
+every table number matched the stored files; framing errors were then fixed
+(checked by me and tests, 539 pass; not re-reviewed).
+
+**CORRECTION (earlier entries not edited).** "The networks beat the constant
+guess on only 5 and 6 of 30 designs" compares STRETCHED network maps with an
+UNSTRETCHED constant. Like for like: as produced, 14 and 14 of 30 (median
+U-Net 31.7, FNO 50.0, constant 43.2); both stretched, 11 and 14 (constant
+82.4). The verdict "not shown to beat a constant" is unchanged. Also now
+stated: against the blur scaled to fit on training designs (stored, flagged as
+favouring the blur; median 39.6) both networks are "Worse", closer on only 4 of
+30 each. The demo page wording is corrected to say what was compared.
+
 ### 2026-12-03 — Whole-branch review: findings, and the first set of fixes
 
 Three independent reviewers (ML code; electromigration code; claims and

@@ -92,6 +92,19 @@ exists here: it shows PDNSim's map, a blur of where the cells are, and stored
 scores. Say with it: on `nangate45/gcd` and `sky130hd/gcd` a constant guess
 scores closer than either IR-drop network.
 
+## One standalone PDF
+
+```bash
+python3 util/ml/congestion/report_pdf.py                      # experiments/report/research_summary.pdf
+python3 util/ml/congestion/report_pdf.py --author "Name"      # no name is printed unless given
+```
+
+Tables and pictures come from the stored results; the study-level findings are
+typed in the script from the dev log. IR drop: compare like with like. Scored as
+produced, each network is closer than a constant guess on 14 of 30 designs; the
+"5 and 6 of 30" figure sets stretched network maps against an unstretched
+constant.
+
 ## Demo path
 
 The longer path, report by report. All commands are run from `flow/`. They read stored results and write only report

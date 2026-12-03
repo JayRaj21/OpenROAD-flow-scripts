@@ -646,7 +646,7 @@ def irdrop_overall(analysis: dict) -> list:
         first = (f"{beats_blur} of {len(networks)} network types were clearly better than a blur and {beats_constant} "
                  f"of {len(networks)} clearly better than a constant guess.")
     sentences = [f"Across {blur[0]['n']} designs, by the test rule set in advance: {first}"]
-    for pp, how in (("P1", "With stretching"), ("P0", "Without stretching")):
+    for pp, how in (("P1", "With the network maps stretched but the constant guess not, as the test compared them"), ("P0", "Without stretching")):
         sentences.append(f"{how}, {constant_outcome(constant[pp])}")
     return sentences
 

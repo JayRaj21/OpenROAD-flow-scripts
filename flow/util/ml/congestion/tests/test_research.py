@@ -357,7 +357,7 @@ class IRDropTests(Case):
         self.assertIn("say little about the unscaled models", text)
         self.assertIn("the Fourier neural operator 10.0, ", text)
         self.assertIn("No model clearly beats a blur, and none is shown to beat a constant guess.", text)
-        self.assertIn("With stretching, the two network types had lower error than the constant guess on only 5 and 5 "
+        self.assertIn("With the network maps stretched but the constant guess not, as the test compared them, the two network types had lower error than the constant guess on only 5 and 5 "
                       "of 30 designs", text)
         self.assertIn("finds both networks worse than the constant guess", text)
         self.assertIn("Without stretching, the two network types had lower error than the constant "
