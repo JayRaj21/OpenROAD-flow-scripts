@@ -26,8 +26,9 @@ Stages (`--stage`):
   d5      failure anatomy from the stored sweeps
   report  reading rules R1-R4 and the markdown summary
 
-power_grid is NOT available at inference; D2 and the `ridge_inputs_plus_power`
-variant are diagnostic oracles only. power_grid is divided by its own max per
+D2 and the `ridge_inputs_plus_power` variant use power_grid as a diagnostic
+ceiling. (An earlier version said power_grid is not available at inference; that
+was wrong: it can be computed from the placement. See DESIGN_RUNS 2026-11-30.) power_grid is divided by its own max per
 design before use (scale differs by orders of magnitude across PDKs).
 
 Run from flow/:
@@ -348,7 +349,7 @@ def reading_rules(m_unet, m_oracle, lc75, lc100, m_ridge, m_cal3, m_raw3):
     else:
         r3 = "the U-Net beats the linear filter bank by more than 10% (nonlinearity is doing real work)"
     if m_cal3 < m_unet:
-        r4 = "calibrated blur beats unet32: calibration changes the 'U-Net ties blur' conclusion in blur's favour"
+        r4 = "calibrated blur beats unet32: calibration lower error than the network on this comparison"
     elif m_cal3 > m_unet:
         r4 = "unet32 still beats calibrated blur on median MSE"
     else:
@@ -615,7 +616,7 @@ def build_report(results, arch_path, ready_path):
     )
 
     L = ["# Thermal U-Net vs blur diagnostics: summary", ""]
-    L += ["M = median held-out MSE over the 30 designs (9 leave-one-family-out folds). Stored torch arches use the per-design mean over seeds. Rows marked ORACLE use the true power_grid, unavailable at inference.", ""]
+    L += ["M = median held-out MSE over the 30 designs (9 leave-one-family-out folds). Stored torch arches use the per-design mean over seeds. Rows marked ORACLE use the true power_grid, the same map HotSpot was given (it can be computed from the placement). Earlier conclusions drawn from these rows were corrected later; see DESIGN_RUNS.md.", ""]
     L += ["| predictor | M (median MSE) | mean MSE | median Spearman |", "|---|---|---|---|"]
     for name, med, mean, rho in rows:
         L.append(f"| {name} | {_fmt(med)} | {_fmt(mean)} | {_fmt(rho, 3)} |")

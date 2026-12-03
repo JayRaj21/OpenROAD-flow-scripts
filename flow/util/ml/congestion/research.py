@@ -55,7 +55,8 @@ EM_TITLE = "Wear of the power wiring (electromigration)"
 NETWORKS = (("unet32", "U-Net (a common image-to-image network)"), ("fno", "Fourier neural operator (a second network type)"))
 CHECK_NAMES = {
     **em_overview.CHECK_NAMES,
-    "A1b": "Links from the grid down to the cells: none carries more than the busiest ranked wire on the lowest layer",
+    "A1b": "Short links inside cell pins listed in the tool's report: none carries more than the busiest ranked wire on the "
+           "lowest layer (this does not cover the links from the grid down to the cells)",
     "A1d": "Share of the tool's report rows matched to a wire or via",
 }
 GROUP_CAPTION = {
@@ -800,8 +801,13 @@ def fill_thermal(section, args, report, torch, key, checkpoint):
             report.error(report.rescale(gaussian_filter(estimates[k], width)), truths[k])
             < report.error(report.rescale(saved[k]), truths[k]) for k in estimates)
         # visible, not folded: without it the headline reads as a one-design result
+        plain = sum(k.startswith("ihp-") for k in estimates)
         blur_caveats.insert(0, f"This is not only this design: the blur has lower error than the saved model on {lower} of "
-                               f"{len(estimates)} designs.")
+                               f"{len(estimates)} designs" + (f" ({plain} of them, on ihp-sg13g2, have a power estimate "
+                               f"without cell-type weighting)." if plain else "."))
+        if key.startswith("ihp-"):
+            blur_caveats.insert(0, "This design's power estimate and reference heat map are not weighted by cell type "
+                                   "(its cell names were not recognised), unlike most designs.")
     else:
         section.update(status="partial", reason="no blur comparison")
         section["headline"] = (

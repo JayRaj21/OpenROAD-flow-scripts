@@ -35,7 +35,7 @@ raw-input model has no training record to rebuild it from.
 |---|---|
 | HotSpot | An external heat simulator. It makes the thermal labels. |
 | PDNSim | OpenROAD's power-grid analysis (`analyze_power_grid`). |
-| Power estimate | Cell area weighted by cell type, scaled to a fixed 10 W/mm^2. It is not a power analysis. HotSpot gets this same map. |
+| Power estimate | Cell area weighted by cell type, scaled to a fixed 10 W/mm^2. It is not a power analysis. HotSpot gets this same map. **Gap:** the three ihp-sg13g2 designs got no cell-type weighting (their cell names are not recognised), so 3 of the 30 designs use plain cell area. |
 | Blur | A Gaussian smoothing of an input map. It needs no training. |
 | U-Net, FNO | Two kinds of neural network. |
 | Error | Mean squared error against the simulator's map. Lower is better. |
@@ -166,7 +166,7 @@ Do not run `run_thermal_demo.sh` during a demo. It trains a model and
 | help | Only `--help` (or `bash -n`) was run. |
 | not run | Not run for this README. |
 
-All 13 `tests/test_*.py` files passed (2 tests skipped). The shell scripts
+All 14 `tests/test_*.py` files passed (2 tests skipped). The shell scripts
 (`run_*.sh`, `data_collection/`, `loop/`) pass `bash -n`.
 
 ```bash
@@ -265,8 +265,9 @@ bash $C/run_thermal_demo.sh --help                                          # he
   batch extractor do not make it; use `extract_power_estimate.py`.
 - `predict_thermal.py --odb <3_place.odb>` takes a container path (not run).
 - `visualize_thermal.py` labels gf180, ihp-sg13g2 and sky130hs designs as
-  sky130hd in its filter. Any temperatures it shows are label values, which are
-  not realistic.
+  sky130hd in its filter. It shows relative maps only (each stretched to its own
+  range); its scores include designs used for training. The temperatures printed
+  for the reference are HotSpot label values, which are not realistic.
 - Family test: `training/family_holdout_eval.py --stage gate|train|analyze`
   (help). Power-map experiment: `training/power_input_eval.py` (help).
 
@@ -423,6 +424,8 @@ and "three bumps" wording.
   without its conditions.
 - Do not use the 5-design result as proof for unfamiliar circuits.
 - 30 designs from 9 circuit families. They are not independent.
+- 3 of them (ihp-sg13g2) have labels and power estimates without cell-type
+  weighting. How much this moves any thermal number has not been measured.
 
 **IR-drop**
 - Do not say the models beat blur decisively. That claim was withdrawn.

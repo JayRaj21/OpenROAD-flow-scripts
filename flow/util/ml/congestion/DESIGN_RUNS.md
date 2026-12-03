@@ -95,6 +95,37 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 — Whole-branch review: findings, and the first set of fixes
+
+Three independent reviewers (ML code; electromigration code; claims and
+hygiene). The family-by-family test, never reviewed before, reproduced exactly,
+as did the power-input and integration comparisons and every stored EM ranking,
+comparison and overview. Merges cleanly with the local `origin/master`.
+
+**FINDING that changes an earlier statement: the three ihp-sg13g2 designs have
+no cell-type weighting.** `_cell_power_weight` classifies cells by name and IHP
+names (sg13g2_dfrbpq_1, sg13g2_dlhq_1, sg13g2_lgcp_1) match nothing, so their
+thermal labels and power estimates use plain cell area. "Weighted by cell type"
+in this log is therefore wrong for 3 of 30 designs. Comparisons that give the
+network and the blur the same estimate stay internally consistent; how much the
+other thermal numbers move is NOT measured. Fixing and rerunning is the next
+task (user's order: these fixes, a PDF report, then this).
+
+**Fixed now (checked by tests, 539 pass, and by me; not re-reviewed):** the IHP
+gap documented (README, code, demo page); the demo's pin-link check label no
+longer claims the grid-to-cell links; `visualize_thermal.py` no longer converts
+predictions to degrees with the reference's own range (maps are relative);
+`diagnose_thermal.py` and `view_report.py` no longer generate withdrawn or
+outdated claims; the compare tool says "same loads" only when activity matches.
+
+**Found, not yet fixed:** the demo's Docker path ignores `--data-dir` when
+ranking; `em_ranking.py` has no path guard on `--dir`; the tools could read a
+pre-signed-check A2 differently (none exists now); two data scripts could
+silently overwrite mismatched files (current data is fine); the Docker image,
+HotSpot and Python packages are unpinned; old commits (August, September) carry
+AI attribution lines and session links; `docs/references/` holds a literature
+survey PDF unrelated to the results.
+
 ### 2026-12-03 — Demo page tidied; dead links explained and a `serve` command added
 
 **Why the links were dead.** The browser here is snap Firefox, which cannot read

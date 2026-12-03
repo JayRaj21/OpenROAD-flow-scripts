@@ -192,6 +192,10 @@ def _cell_power_weight(master_name: str, is_block: bool) -> float:
     Power-density multiplier for a standard cell, based on its master name
     and whether it's a hard macro (master.isBlock()). Macros get their own
     weight regardless of name; standard cells are classified by name substring.
+
+    Known gap: ihp-sg13g2 names (sg13g2_dfrbpq_1, sg13g2_dlhq_1, clock gate
+    sg13g2_lgcp_1) match no token, so those designs get plain cell area. Some
+    sky130 (dfxbp, dfrbp, dlclkp) and nangate45 (DLH_X1) names are missed too.
     """
     if is_block:
         return _MACRO_WEIGHT

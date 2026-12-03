@@ -418,8 +418,13 @@ def supply_answer(ref: dict, other: dict, pair_results: dict) -> dict:
     sentences, classes = [], {}
     current = "ground return current" if ref["net_type"] == "ground" else "supply current"
     ratio = other["total_current_a"] / ref["total_current_a"]
+    if _scale_ratio(ref, other) == 1:
+        note = "(the loads are the same, so this should be 1.000)"
+    else:
+        note = ("(the switching activity differs between these runs as well as the supply, so the changes below mix the two "
+                "effects)")
     sentences.append(f"{label} uses {_supply_name(other)}, against {_supply_name(ref)} in the reference. "
-                     f"Total supply current is {ratio:.3f}x the reference (the loads are the same, so this should be 1.000).")
+                     f"Total {current} is {ratio:.3f}x the reference {note}.")
     ir_ref, ir_other = ref.get("ir_summary"), other.get("ir_summary")
     if ir_ref and ir_other:
         sentences.append(f"Worst IR drop: {ir_ref['drop_pct']:.2f}% in the reference and {ir_other['drop_pct']:.2f}% in this run "

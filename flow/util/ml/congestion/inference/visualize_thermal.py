@@ -2,6 +2,10 @@
 Generate a self-contained HTML report comparing predicted vs ground-truth
 thermal maps for every design in the data directory.
 
+Both maps are relative: each is stretched to run from its own lowest to its own
+highest value. The model does not predict degrees. Scores include any designs
+the model was trained on.
+
 Usage (from flow/):
   python3 util/ml/congestion/inference/visualize_thermal.py \\
       --data-dir   util/ml/congestion/data \\
@@ -133,13 +137,13 @@ def collect(data_dir, model, device, inputs="raw"):
         with torch.no_grad():
             pred = thermal_heatmap(model, x_t)[0, 0].cpu().numpy()
 
+        # stretched on its own range, as the reference is; nothing from the reference is used
+        p_lo, p_hi = float(pred.min()), float(pred.max())
+        pred = (pred - p_lo) / (p_hi - p_lo) if p_hi > p_lo else np.full_like(pred, 0.5)
+
         mae = float(np.abs(pred - t_norm).mean())
         with np.errstate(invalid="ignore"):
             corr = float(np.corrcoef(pred.ravel(), t_norm.ravel())[0, 1])
-
-        # Predicted temperature = rescale pred [0,1] back to °C using GT range.
-        # This is an approximation: assumes model output spans the same range as GT.
-        pred_c = pred * (t_hi - t_lo) + t_lo
 
         rows.append(
             {
@@ -150,10 +154,8 @@ def collect(data_dir, model, device, inputs="raw"):
                 "t_max": round(t_hi, 1),
                 "delta": round(t_hi - t_lo, 2),
                 "cell": _arr_to_b64(cell, "Blues", 0, float(cell.max()) or 1),
-                # Ground truth with °C colorbar so absolute temperatures are readable.
-                "gt": _arr_to_b64(t, "hot", t_lo, t_hi, colorbar_label="°C"),
-                # Predicted in °C (rescaled from normalised output via GT range).
-                "pred": _arr_to_b64(pred_c, "hot", t_lo, t_hi, colorbar_label="°C"),
+                "gt": _arr_to_b64(t_norm, "hot", 0.0, 1.0, colorbar_label="relative"),
+                "pred": _arr_to_b64(pred, "hot", 0.0, 1.0, colorbar_label="relative"),
             }
         )
         print(
@@ -215,6 +217,7 @@ select:focus,input:focus{{outline:1px solid var(--accent)}}
 <body>
 <header>
   <h1>Thermal Prediction Report</h1>
+  <span class="meta">Relative maps only, each stretched to its own range; no degrees are predicted. Scores include designs the model may have been trained on. The °C figures on each card are the HotSpot reference's, not a prediction.</span>
   <span class="meta">{checkpoint} &nbsp;·&nbsp; {arch} &nbsp;·&nbsp; {n} designs</span>
 </header>
 <div class="controls">
@@ -271,15 +274,15 @@ function render(){{
         <div class="card-stats">
           <div class="stat"><span class="stat-val" style="color:${{fc}}">${{r.corr.toFixed(3)}}</span><span class="stat-lbl">corr</span></div>
           <div class="stat"><span class="stat-val">${{r.mae.toFixed(3)}}</span><span class="stat-lbl">mae</span></div>
-          <div class="stat"><span class="stat-val" style="color:${{tempColor(r.t_min,r.t_max)}}">${{fmtTemp(r.t_min)}}–${{fmtTemp(r.t_max)}}</span><span class="stat-lbl">°C range</span></div>
+          <div class="stat"><span class="stat-val" style="color:${{tempColor(r.t_min,r.t_max)}}">${{fmtTemp(r.t_min)}}–${{fmtTemp(r.t_max)}}</span><span class="stat-lbl">HotSpot °C</span></div>
           <div class="stat"><span class="stat-val">${{r.delta.toFixed(2)}}°</span><span class="stat-lbl">ΔT</span></div>
         </div>
       </div>
       <div class="corr-bar"><div class="corr-fill" style="width:${{Math.max(0,r.corr)*100}}%;background:${{fc}}"></div></div>
       <div class="panels">
         <div class="panel"><span class="panel-lbl">Cell density</span><img src="data:image/png;base64,${{r.cell}}" alt="cell density"></div>
-        <div class="panel"><span class="panel-lbl">Ground truth</span><img src="data:image/png;base64,${{r.gt}}" alt="ground truth"></div>
-        <div class="panel"><span class="panel-lbl">Predicted</span><img src="data:image/png;base64,${{r.pred}}" alt="predicted"></div>
+        <div class="panel"><span class="panel-lbl">HotSpot (relative)</span><img src="data:image/png;base64,${{r.gt}}" alt="ground truth"></div>
+        <div class="panel"><span class="panel-lbl">Model (relative)</span><img src="data:image/png;base64,${{r.pred}}" alt="predicted"></div>
       </div>
     </div>`;
   }}).join('');

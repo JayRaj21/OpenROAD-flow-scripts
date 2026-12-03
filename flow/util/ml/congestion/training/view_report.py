@@ -416,6 +416,9 @@ footer {{ margin-top: 40px; color: var(--text-muted); font-size: 0.8rem; }}
 </style>
 </head>
 <body>
+  <p style="border:2px solid #d03b3b;border-radius:6px;padding:10px 14px"><strong>Superseded.</strong> Later work corrected this page's
+  reading: the blur baseline was mis-scaled, and networks and baselines were not rescaled alike. Do not quote its verdicts. See
+  DESIGN_RUNS.md (entries of 2026-11-02 and 2026-11-03) and README.md.</p>
 <div class="page">
   <h1>Architecture bake-off report</h1>
   <p class="subtitle">Comparing the production model against alternatives, on held-out chip designs it never trained on. Generated straight from <code>arch_sweep.py --analyze</code>'s own numbers.</p>

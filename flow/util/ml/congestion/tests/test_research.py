@@ -708,5 +708,11 @@ class ServeTests(Case):
         self.assertIn("http://127.0.0.1:", text)
 
 
+class TestReviewFixes(unittest.TestCase):
+    def test_the_pin_link_check_does_not_claim_the_grid_to_cell_links(self):
+        self.assertIn("does not cover the links from the grid down to the cells", research.CHECK_NAMES["A1b"])
+        self.assertTrue(research.CHECK_NAMES["A1b"].startswith("Short links inside cell pins"))
+
+
 if __name__ == "__main__":
     unittest.main()
