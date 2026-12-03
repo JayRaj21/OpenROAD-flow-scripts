@@ -95,6 +95,22 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — README for the branch added
+
+`README.md` in this folder describes the tool families and their status, a demo
+path, how to run each tool, the findings (including negative and reversed ones)
+with evidence strength, reproducibility, limits and next steps. Drafted from the
+code and this log, independently fact-checked (all numbers and options
+confirmed; two errors and several understatements corrected), the corrections
+not re-reviewed. The older congestion header above this changelog is out of
+date; start from the README.
+
+**Found broken while writing it (not fixed):** `run_pipeline.sh` calls
+`train_classical.py`, `train_swin.py` and `train_diffusion.py`, which do not
+exist; `inference/evaluate.py` fails on `import swin` (and `predict.py --model
+swin` imports the same missing module, seen in code only);
+`pipeline/run_pipeline.py` resolves its flow folder to `flow/util` and exits.
+
 ### 2026-12-02 (result) — sky130hd current-limit comparison: nothing over under the stated conditions, and the conditions matter
 
 Built, independently reviewed, one correction round (checked by tests and by
