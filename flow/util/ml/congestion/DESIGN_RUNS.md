@@ -95,6 +95,29 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration overview page for the three designs
+
+New `reliability/em_overview.py` (tests `test_em_overview.py`, 36) writes one
+local page from the existing as-designed and supply-comparison results, with no
+new runs: `python3 util/ml/congestion/reliability/em_overview.py --out
+util/ml/congestion/experiments/em/overview.html`. It is a renderer meant to be
+shown to people: limits first, summary and checks, a current-density chart,
+top-10 tables, temperature scenarios, supply what-ifs, glossary. It names no
+winner: lifetimes are relative within a design only.
+
+Built, independently reviewed (all numbers matched the JSON), one correction
+round checked by tests, screenshots and me, not by a second reviewer. Review
+findings fixed: a "pass" on the pin-link check sat beside a stored finding that
+an unranked grid-to-cell-pin link carries 111% (gcd) / 99.9% (ibex) of the
+headline wire's current (reviewer's one-off figures; not checked on swerv),
+now a boxed limit; a gap figure could be taken from another design's data when
+folders were passed in a different order; wrong run types were labelled
+silently; check codes and the planned-but-not-met check were unexplained;
+near-ties were unmarked. The single-bump (ibex) and three-bump (swerv) wording
+for the pin-removed layouts comes from this log, not from the files read, and
+the page says so. Known rough edges: the quoted comparison sentences still use
+unit ids, and wide tables need sideways scrolling on a narrow screen.
+
 ### 2026-12-02 (result) — Electromigration ranking, bump scan with every site kept
 
 Built, independently reviewed, one correction round (checked by tests and by
