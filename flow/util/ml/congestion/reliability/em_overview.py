@@ -583,14 +583,19 @@ def _warning_text(warning: str, runs: list) -> str:
 
 
 def _absent_notes(pair, run) -> list:
-    """The stored explanation where a top place is taken by a unit the reference does not rank."""
+    """Why a top place can be lost to a unit the reference does not rank, in plain words."""
     out = []
     for kind in KINDS:
-        if not _get(pair, "supply_answer", "classes", kind, "n_other_top_absent_in_ref"):
+        absent = _get(pair, "supply_answer", "classes", kind, "n_other_top_absent_in_ref")
+        shown = _get(pair, "supply_answer", "classes", kind, "shown")
+        if not absent or shown is None:
             continue
-        for sentence in _get(pair, "supply_answer", "sentences") or []:
-            if sentence.startswith(f"{kind.capitalize()}: "):
-                out.append(f"<p class='mut'>From the comparison for '{esc(_layout_name(run))}': {esc(sentence)}</p>")
+        one = absent == 1
+        out.append(f"<p class='mut'>In the layout '{esc(_layout_name(run))}', {absent} of the {shown} most stressed {kind}s "
+                   f"{'was' if one else 'were'} not ranked in the reference run, where {'it' if one else 'they'} carried no "
+                   f"measurable current. {'It takes' if one else 'They take'} {'a place' if one else 'places'} in this "
+                   f"layout's top {shown}, and the order agreement leaves {'it' if one else 'them'} out, because it compares "
+                   f"only {kind}s ranked in both runs.</p>")
     return out
 
 

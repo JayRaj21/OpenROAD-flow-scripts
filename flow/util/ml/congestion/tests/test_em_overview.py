@@ -408,14 +408,23 @@ class TestSupply(unittest.TestCase):
         self.assertIn("add up to the supply current, layout 'points near the quarter centres': fail.", page)
         self.assertIn("above 10%. That line is a judgment call; typical voltage drop budgets are tighter", page)
 
-    def test_stored_explanation_for_a_place_taken_by_an_unranked_unit(self):
+    def test_a_place_taken_by_an_unranked_unit_is_explained_in_plain_words(self):
         designs = fixtures()
         answer = designs[0]["compare"]["pairs"][0]["supply_answer"]
-        answer["sentences"] = ["Wire: 9 of the 10 worst wires stay; Ranked only in this run: w0.", "Via: all stay."]
-        answer["classes"]["wire"]["n_other_top_absent_in_ref"] = 1
+        answer["sentences"] = ["Wire: 9 of the 10 worst wires stay; Ranked only in this run: w0."]
+        answer["classes"]["wire"].update(n_other_top_absent_in_ref=1, shown=10)
         page, _ = render(designs)
-        self.assertIn("Ranked only in this run: w0.", page)
-        self.assertNotIn("Via: all stay.", page)
+        self.assertIn("1 of the 10 most stressed wires was not ranked in the reference run", page)
+        self.assertIn("It takes a place", page)
+        self.assertNotIn("Ranked only in this run", page)
+        self.assertNotIn("most stressed vias was", page)
+        answer["classes"]["wire"]["n_other_top_absent_in_ref"] = 3
+        page, _ = render(designs)
+        self.assertIn("3 of the 10 most stressed wires were not ranked", page)
+        self.assertIn("They take places", page)
+        answer["classes"]["wire"]["n_other_top_absent_in_ref"] = 0
+        page, _ = render(designs)
+        self.assertNotIn("not ranked in the reference run", page)
 
 
 class TestPage(unittest.TestCase):

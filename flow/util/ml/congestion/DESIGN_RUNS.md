@@ -95,6 +95,15 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Overview page: plain-language notes in place of quoted comparison sentences
+
+`em_overview.py` no longer quotes the comparison tool's sentences (which used
+internal wire ids) under the supply tables; it writes a short plain note from
+the stored count of top-10 units not ranked in the reference run. Page checked
+for leftover ids and folder names (none); tests 36 pass. Done directly, without
+the pipeline or a separate review. This removes the first rough edge named in
+the entry below; sideways scrolling on narrow screens remains.
+
 ### 2026-12-02 — Electromigration overview page for the three designs
 
 New `reliability/em_overview.py` (tests `test_em_overview.py`, 36) writes one
