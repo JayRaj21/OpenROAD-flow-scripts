@@ -72,7 +72,17 @@ Known broken, found while writing this file:
 python3 util/ml/congestion/research.py list                            # what exists for which design
 python3 util/ml/congestion/research.py demo --design nangate45/gcd     # one page: thermal, IR drop, EM
 python3 util/ml/congestion/research.py em --design sky130hd/gcd        # one section, printed (also thermal, irdrop)
+python3 util/ml/congestion/research.py serve --design nangate45/gcd    # if the page's links do not open
 ```
+
+Each section of the page gives one headline, its pictures and tables, and at
+most four points to read with it; the rest is folded under "More detail".
+
+Some browsers cannot read hidden folders (snap Firefox, for a checkout under
+`~/.treehouse`): the page then opens from a copy and its links lead nowhere.
+`serve` prints an address that works. It serves the experiments folder to this
+machine only (127.0.0.1, port 8765 or a free one) until Ctrl+C. It builds
+nothing, so run `demo` first.
 
 The page is written to `experiments/demo/<platform>_<design>/index.html`, in a
 few seconds, from stored results. It writes nowhere else and refuses a folder it

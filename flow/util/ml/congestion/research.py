@@ -5,23 +5,29 @@ It only reads data that already exists and calls the existing tools. From flow/:
   python3 util/ml/congestion/research.py list
   python3 util/ml/congestion/research.py thermal|irdrop|em --design nangate45/gcd
   python3 util/ml/congestion/research.py demo --design nangate45/gcd
+  python3 util/ml/congestion/research.py serve --design nangate45/gcd
 
 demo writes <experiments>/demo/<platform>_<design>/index.html. The other subcommands write nothing.
+serve shows the experiments folder to this machine only, for browsers that cannot open the page's links from disk.
 """
 
 import argparse
 import base64
 import datetime
+import errno
 import glob
 import html
+import http.server
 import io
 import json
+import mimetypes
 import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import urllib.parse
 
 import numpy as np
 
@@ -42,6 +48,7 @@ INFERENCE_TIMEOUT_S = 300
 # Above extract_em_segments.py's own 3600 s limit on its container, so that limit is reached first.
 EXTRACT_TIMEOUT_S = 3900
 TOP_N = 5
+DEFAULT_PORT = 8765
 THERMAL_TITLE = "Heat map (thermal)"
 IRDROP_TITLE = "Voltage drop on the power grid (IR drop)"
 EM_TITLE = "Wear of the power wiring (electromigration)"
@@ -67,9 +74,10 @@ IRDROP_LIMITS = (
     "The maps are relative: each shows where the drop is larger or smaller, not volts.",
     "The stored scores come from networks trained for those test runs, not from a model file on this machine.",
 )
+STRETCH_QUOTE = "The P1 comparisons therefore say little about the unscaled models."
 EM_LIMITS = (
-    "The ranking only compares pieces within this design. It says nothing about how long a chip lasts.",
-    "It is not a manufacturing approval check.",
+    "The ranking only compares pieces within this design. It says nothing about how long a chip lasts, and it is not a "
+    "manufacturing approval check.",
     "Switching activity is assumed, not simulated, and the way power enters the grid is the analysis tool's model.",
     "Short links from the grid into the cells, and metal inside cells, are not ranked.",
 )
@@ -82,8 +90,8 @@ NOT_THIS = (
 
 
 def new_section(title: str, limits=()) -> dict:
-    return {"title": title, "status": "not available", "reason": "", "sentences": [], "limits": list(limits),
-            "images": {}, "links": {}, "lead": [], "tables": [], "boxes": [], "detail": [], "sources": [], "missing": []}
+    return {"title": title, "status": "not available", "reason": "", "headline": "", "sentences": [],
+            "limits": list(limits), "images": {}, "links": {}, "tables": [], "detail": [], "sources": [], "missing": []}
 
 
 def unavailable(section: dict, reason: str, missing=()) -> dict:
@@ -201,7 +209,9 @@ def em_section(args, platform: str, design: str, out_dir: str | None = None) -> 
         if not os.path.isfile(os.path.join(folder, "em.rpt")):
             return unavailable(section, "the electromigration folder holds no extracted currents", [f"file {path}"])
         section.update(status="partial", reason="the currents were extracted but not ranked yet")
-        section["sentences"] = [f"To rank them, run from flow/: python3 util/ml/congestion/reliability/em_ranking.py --dir {folder}"]
+        section["headline"] = "The currents were extracted but not ranked yet, so there is no finding here."
+        section["limits"].insert(
+            0, f"To rank them, run from flow/: python3 util/ml/congestion/reliability/em_ranking.py --dir {folder}")
         return section
     try:
         fill_em(section, args, platform, design, folder, path, out_dir)
@@ -266,11 +276,16 @@ def fill_em(section, args, platform, design, folder, path, out_dir):
     })
     section["sentences"] += [f"Check \"{CHECK_NAMES.get(c['id'], c['title'])}\": {em_ranking._status(c)}." for c in checks
                              if c["id"] in ("A1a", "A2")]
+    highest = []
     for kind, plural in (("wire", "wires"), ("via", "vias")):
         units = sorted((u for u in result["units"] if u["kind"] == kind), key=lambda u: u["rank"])[:TOP_N]
         if not units:
             section["sentences"].append(f"The ranking lists no {plural}.")
             continue
+        top = f"{units[0]['j_ma_cm2']:.4g}"
+        layers = dict.fromkeys(u["layer"] for u in result["units"]
+                               if u["kind"] == kind and f"{u['j_ma_cm2']:.4g}" == top)
+        highest.append(f"{top} on {plural} ({', '.join(layers)})")
         section["tables"].append({
             "caption": f"The {len(units)} most stressed {plural} (equal values are ties, in no meaningful order)",
             "header": ["Place", "Metal layer", "Position x, y (micrometres)",
@@ -279,16 +294,39 @@ def fill_em(section, args, platform, design, folder, path, out_dir):
                      for i, u in enumerate(units, 1)],
         })
     if "limits" in result:
-        section["boxes"].append(limit_box(result))
+        section["headline"], section["limits"], background = limit_text(result)
+        section["sentences"] += background
     else:
+        section["headline"] = plain_em_headline(result, highest)
         section["sentences"].append("No current limits are applied here: the pieces are compared with each other only.")
+        if balance_status(result) != "pass":
+            section["limits"].append(balance_text(result))
     section["detail"] = [f"Text written by the ranking tool when it ran (file dated {made}). It uses the tool's own "
                          "labels and may be out of date.", *result["answers"]]
     section["links"] = em_links(args, platform, design, folder, out_dir or ".")
 
 
+def balance_status(result: dict) -> str:
+    balance = next((c for c in result["checks"] if c["id"] == "A2"), None)
+    return "not recorded" if balance is None else em_ranking._status(balance)
+
+
+def balance_text(result: dict) -> str:
+    return f"{CHECK_NAMES['A2']} (balance check): {balance_status(result)}."
+
+
+def plain_em_headline(result: dict, highest: list) -> str:
+    if not highest:
+        return "The ranking lists no wires or vias."
+    status = balance_status(result)
+    balance = "" if status == "pass" else f"; balance check: {status}"
+    return (f"On this design, with {em_ranking._activity_text(result)}, the highest current density is "
+            f"{' and '.join(highest)}, in millions of amps per square cm (a ranking within this design only; no current "
+            f"limit is applied{balance}).")
+
+
 def over_elsewhere(lim: dict) -> str:
-    """The sentence saying under which other readings something is over a limit, or "" when none is."""
+    """The clause saying under which other readings something is over a limit, or "" when none is."""
     cases, partial = [], False
     hot = next((d for d in lim["derated"] or [] if d["n_over"]), None)
     if hot:
@@ -298,63 +336,81 @@ def over_elsewhere(lim: dict) -> str:
         cases.append("if the via limit is meant per via group")
     if not cases:
         return ""
-    text = ", or ".join(cases)
-    return f" {text[0].upper()}{text[1:]}, some {'can be' if partial else 'are'} over (below)."
+    return f"{', or '.join(cases)}, some {'can be' if partial else 'are'} over"
 
 
-def limit_box(result: dict) -> dict:
+def limit_text(result: dict) -> tuple:
+    """(headline, the visible caveats, background) of the comparison with the current limits."""
     lim = result["limits"]
     compared = sum(p["n_units"] for p in lim["per_layer"])
     over = sum(p["n_over"] for p in lim["per_layer"])
     at = f"{lim['temperature_c']:g} °C"
     if compared:
-        worst = lim["top"][0]
-        heading = (f"Compared with the technology file's current limits at {at} with vias read per cut: {over} of "
-                   f"{compared} compared wires and vias are over their limit. The most heavily used one (a "
-                   f"{worst['kind']} on layer {worst['layer']}) carries {worst['usage'] * 100:.3g}% of its limit."
-                   f"{over_elsewhere(lim)}")
+        finding = f"{over} of {compared} compared wires and vias are over the technology file's current limits at {at}"
     else:
-        heading = f"No wire or via could be compared with the technology file's current limits at {at}."
-    items = [f"A via is made of one or more small holes filled with metal, called cuts. Per cut: each hole is held to "
-             f"the limit on its own, and vias are compared {lim['via_basis']}; in a real group the edge holes carry "
-             "more. Per via group: all the holes at one spot share a single limit."]
-    if compared and lim["top"][0]["offset_match"]:
-        items.append("The most heavily used via was matched to the tool's report by a fallback rule, because neither "
-                     "end of the report row sits on it.")
+        finding = f"no wire or via could be compared with the technology file's current limits at {at}"
+    elsewhere = over_elsewhere(lim)
+    if elsewhere:
+        finding += f", {'and also' if over else 'but'} {elsewhere}"
+    conditions = ["not every layer was compared"] if lim["not_compared"] else []
+    conditions += [f"balance check: {balance_status(result)}", "not a manufacturing approval check"]
+    headline = (f"On this design, with {em_ranking._activity_text(result)} and vias read per cut, {finding} "
+                f"({'; '.join(conditions)}).")
+    caveats = [EM_LIMITS[0], limit_readings(lim), limit_coverage(lim), limit_activity(result, compared)]
+    background = ["A via is made of one or more small holes filled with metal, called cuts. Per cut: each hole is held "
+                  "to the limit on its own. Per via group: all the holes at one spot share a single limit."]
+    return headline, caveats, background
+
+
+def limit_readings(lim: dict) -> str:
     library = lim["library_temperature_c"]
     cells = "an unidentified temperature" if library is None else f"{library:g} °C"
-    items.append(f"Temperature: the limits are for {at} only. The power figures come from the cell library at {cells}.")
+    text = [f"Temperature: the limits are for {lim['temperature_c']:g} °C only. The power figures come from the cell "
+            f"library at {cells}."]
     if lim["derated"]:
         shown = "; ".join(
             f"at {d['t_c']:g} °C the highest use would be {d['lowest'] * 100:.0f}% to {d['highest'] * 100:.0f}% of the "
             f"limit, with something over it in {d['n_over']} of {d['n_combinations']} choices of the formula's settings"
             for d in lim["derated"])
-        items.append("Hotter operation (an estimate, not part of the technology file, using Black's equation for how "
-                     f"wear speeds up with heat): {shown}.")
+        text.append("Hotter operation (an estimate, not part of the technology file, using Black's equation for how "
+                    f"wear speeds up with heat): {shown}.")
         far = [f"{d['t_c']:g} °C" for d in lim["derated"] if d["t_c"] >= 125]
         if far:
-            items.append(f"The {' and '.join(far)} figures are far outside the range where the estimate formula has "
-                         "any support.")
+            text.append(f"The {' and '.join(far)} figures are far outside the range where the estimate formula has "
+                        "any support.")
+    text.append(f"Vias are compared {lim['via_basis']}; in a real group the edge holes carry more.")
     array = lim["per_array"]
     if array:
-        items.append("If the via limit is meant per via group, the number of vias over their limit would be "
-                     f"{array['n_over']}, and the most used would be at {array['max_usage'] * 100:.3g}%.")
+        text.append("If the via limit is meant per via group, the number of vias over their limit would be "
+                    f"{array['n_over']}, and the most used would be at {array['max_usage'] * 100:.3g}%.")
+    return " ".join(text)
+
+
+def limit_coverage(lim: dict) -> str:
+    text = []
     skipped = [f"{n['layer']} {n['kind']}s ({n['reason']})" for n in lim["not_compared"]]
     if skipped:
-        items.append(f"Not compared: {'; '.join(skipped)}.")
+        text.append(f"Not compared: {'; '.join(skipped)}.")
     if lim["undefined"]:
-        items.append(f"{len(lim['undefined'])} wires or vias have no comparable limit.")
+        text.append(f"{len(lim['undefined'])} wires or vias have no comparable limit.")
+    text += [EM_LIMITS[2], "Also not checked: limits for alternating current, and signal wires."]
+    return " ".join(text)
+
+
+def limit_activity(result: dict, compared: int) -> str:
+    lim = result["limits"]
+    text = [EM_LIMITS[1], f"The loads use {em_ranking._activity_text(result)}."]
     if compared:
-        largest = lim["top"][0]["usage"]
-        need = ("the most used wire or via is already over its limit" if largest > 1 else
-                f"current would need to rise {1 / largest:.3g} times for the most used one to exceed its limit")
-        items.append(f"Activity: the loads use {em_ranking._activity_text(result)}, not simulated activity; {need}.")
-    balance = next((c for c in result["checks"] if c["id"] == "A2"), None)
-    status = "not recorded" if balance is None else em_ranking._status(balance)
-    items.append(f"{CHECK_NAMES['A2']} (balance check): {status}.")
-    items.append("Also not checked: links from the grid to the cells, metal inside cells, limits for alternating "
-                 "current, and signal wires.")
-    return {"heading": heading, "items": items}
+        worst = lim["top"][0]
+        need = ("so it is already over its limit" if worst["usage"] > 1 else
+                f"so current would need to rise {1 / worst['usage']:.3g} times for it to exceed its limit")
+        text.append(f"The most heavily used piece (a {worst['kind']} on layer {worst['layer']}) carries "
+                    f"{worst['usage'] * 100:.3g}% of its limit, {need}.")
+        if worst["offset_match"]:
+            text.append("The most heavily used via was matched to the tool's report by a fallback rule, because neither "
+                        "end of the report row sits on it.")
+    text.append(balance_text(result))
+    return " ".join(text)
 
 
 def variant_label(suffix: str):
@@ -376,14 +432,16 @@ def variant_label(suffix: str):
 def em_links(args, platform, design, folder, out_dir) -> dict:
     root = os.path.join(args.experiments_dir, "em")
     key = design_key(platform, design)
-    targets = [("Full report of this ranking", os.path.join(folder, "report.html"))]
+    targets = [("Full report of this ranking",
+                "where the stress is on the chip, the most stressed wires and vias, and the checks",
+                os.path.join(folder, "report.html"))]
     other = 0
     for path in sorted(glob.glob(os.path.join(root, f"{key}_*", "report.html"))):
         label = variant_label(os.path.basename(os.path.dirname(path))[len(key) + 1:])
         if label is None:
             other += 1
             label = f"other variant {other}"
-        targets.append((f"Variant: {label}", path))
+        targets.append((f"Variant: {label}", "the same kind of report for a run with this one thing changed", path))
     kinds = {"supply": "ways power enters", "activity": "switching activity levels", "bumps": "supply bump patterns",
              "bumps_i1": "supply bump patterns (interval setting 1)"}
     for path in sorted(glob.glob(os.path.join(root, f"compare_{design}_*", "compare.json"))):
@@ -392,10 +450,13 @@ def em_links(args, platform, design, folder, out_dir) -> dict:
             continue
         folder_dir = os.path.dirname(path)
         kind = os.path.basename(folder_dir)[len(f"compare_{design}_"):]
-        targets.append((f"Comparison of {kinds.get(kind, 'other settings')}", os.path.join(folder_dir, "compare.html")))
+        targets.append((f"Comparison of {kinds.get(kind, 'other settings')}",
+                        "how the order of wires and vias changes between those runs",
+                        os.path.join(folder_dir, "compare.html")))
     if platform == "nangate45":
-        targets.append(("Overview page of the nangate45 designs", os.path.join(root, "overview.html")))
-    return {label: os.path.relpath(path, out_dir) for label, path in targets if os.path.isfile(path)}
+        targets.append(("Overview page of the nangate45 designs", "several nangate45 circuits side by side",
+                        os.path.join(root, "overview.html")))
+    return {label: (os.path.relpath(path, out_dir), about) for label, about, path in targets if os.path.isfile(path)}
 
 
 def minmax(arr: np.ndarray) -> np.ndarray:
@@ -425,9 +486,11 @@ def irdrop_section(args, platform: str, design: str, out_dir: str | None = None)
         "IR drop is how far the supply voltage falls between where power enters and the cells that use it. The first "
         "map is PDNSim's analysis of it.")
     section["images"]["PDNSim's voltage drop (the reference)"] = png(span01(truth))
+    reference = " ".join(IRDROP_LIMITS[:2])
+    score_caveats = []
     scored = irdrop_scores(section, args, key)
     if scored:
-        width, stored_error = scored
+        width, stored_error, score_caveats = scored
         blur = minmax(gaussian_filter(cells, width))
         error = float(np.mean((blur - minmax(truth)) ** 2))
         caption = f"Simple comparison method, not a model: blur of where the cells are (width {width:g}"
@@ -438,25 +501,27 @@ def irdrop_section(args, platform: str, design: str, out_dir: str | None = None)
                 f"gives {error * 1000:.1f}, the same as in the table.")
         else:
             caption += "; not the same score as in the table)"
-            section["sentences"].insert(
-                1, f"The pictured blur and the stored score differ: the picture scores {error * 1000:.1f} and the table "
-                f"holds {stored_error * 1000:.1f}.")
+            reference += (f" The pictured blur and the stored score differ: the picture scores {error * 1000:.1f} and "
+                          f"the table holds {stored_error * 1000:.1f}.")
         section["images"][caption] = png(blur)
     else:
+        section["headline"] = ("No stored test scores are shown for this design, so nothing here is compared with a "
+                               "constant guess.")
         section["sentences"].append("No blur picture is shown, because its width is recorded with the stored scores.")
-    irdrop_prediction(section, args, features, labels, out_dir)
+    model = irdrop_prediction(section, args, features, labels, out_dir)
+    if scored:
+        model += f" {IRDROP_LIMITS[2]}"
+    section["limits"] = [*score_caveats, reference, model]
     return section
 
 
-def irdrop_prediction(section, args, features, labels, out_dir):
+def irdrop_prediction(section, args, features, labels, out_dir) -> str:
+    """Add the saved model's map when there is one; return what has to be said about it."""
     checkpoint = checkpoint_file(args, "irdrop_best.pt")
     if not os.path.isfile(checkpoint):
-        section["sentences"].append("No trained IR-drop model on this machine; the per-design scores below come from "
-                                    "stored re-evaluation runs whose maps were not saved.")
-        return
+        return "No trained IR-drop model on this machine, so no model prediction is shown."
     if out_dir is None:
-        section["sentences"].append("A trained IR-drop model is on this machine; the demo subcommand shows its map.")
-        return
+        return "A trained IR-drop model is on this machine; the demo subcommand shows its map."
     prepare_out_dir(out_dir)
     out = os.path.abspath(os.path.join(out_dir, "irdrop_pred.npz"))
     problem = run_tool([sys.executable, os.path.join(_HERE, "inference", "predict_irdrop.py"),
@@ -464,15 +529,38 @@ def irdrop_prediction(section, args, features, labels, out_dir):
                         "--checkpoint", os.path.abspath(checkpoint), "--out", out], INFERENCE_TIMEOUT_S)
     if problem:
         section.update(status="partial", reason=f"the trained IR-drop model could not be run: {problem}")
-        return
+        return "The saved IR-drop model could not be run, so no model prediction is shown."
     with np.load(out) as p:
         section["images"]["Saved IR-drop model's map"] = png(np.clip(p["irdrop_pred_norm"], 0, 1))
     section["sources"].append(checkpoint)
-    section["sentences"].append("The saved model's map is shown without a score; it has no recorded training split here.")
+    return "The saved model's map is shown without a score; it has no recorded training split here."
+
+
+def constant_finding(errors: dict, constant: float) -> str:
+    """errors maps a network's short name to its error score."""
+    closer = [name for name, value in errors.items() if value < constant]
+    if len(closer) == len(errors):
+        return "both networks are closer to PDNSim than a constant guess"
+    if closer:
+        return f"only the {' and the '.join(closer)} is closer to PDNSim than a constant guess"
+    if all(value > constant for value in errors.values()):
+        return "a constant guess (the same value everywhere) is closer to PDNSim than either network"
+    return "neither network is closer to PDNSim than a constant guess"
+
+
+def irdrop_headline(stretched: dict, raw: dict, constant: float) -> str:
+    short = {arch: name.split(" (")[0] for arch, name in NETWORKS}
+    first, second = (constant_finding({short[a]: scores[a] for a in short}, constant) for scores in (stretched, raw))
+    if first == second:
+        finding = f"{first}, with or without stretching the network maps"
+    else:
+        finding = f"{first} when the network maps are stretched as in the test, but {second} without stretching"
+    return (f"In the stored scores for this design, {finding} (constant guess error {constant * 1000:.1f}, lower is "
+            "closer; networks trained with this circuit family left out).")
 
 
 def irdrop_scores(section, args, key):
-    """Add the stored scores; return (blur width, blur score) for this design, or None when they cannot be read."""
+    """Add the stored scores; return (blur width, blur score, caveats) for this design, or None when unreadable."""
     path = os.path.join(args.experiments_dir, "symmetric_eval.json")
     if not os.path.isfile(path):
         section.update(status="partial", reason="the stored test scores are missing")
@@ -501,15 +589,20 @@ def irdrop_scores(section, args, key):
         section["sentences"].append(f"The stored test scores lack the field {e}, so they are not shown.")
         return None
     section["sources"].append(path)
+    section["headline"] = irdrop_headline(stretched, raw, constant)
     rows = [[f"{name}, average of {count[arch]} training runs", f"{stretched[arch] * 1000:.1f}", f"{raw[arch] * 1000:.1f}"]
             for arch, name in NETWORKS]
     rows += [["Blur of where the cells are", f"{blur * 1000:.1f}", "-"],
              ["The same constant value everywhere", f"{constant * 1000:.1f}", "-"]]
     raised = sum(stretched[a] > raw[a] for a, _ in NETWORKS)
+    effect = f"on this design stretching raised the error of {raised} of {len(NETWORKS)} network types"
     notes = ["In the first score column the network and blur maps were stretched to run from 0 to 1 before scoring; "
-             "the constant guess was not. The second column scores the network maps without stretching. On this "
-             f"design stretching raised the error of {raised} of {len(NETWORKS)} network types."]
-    notes += stretch_note(section, args)
+             "the constant guess was not. The second column scores the network maps without stretching."]
+    stretch = f"The test stretched the network and blur maps but not the constant guess, and {effect}"
+    quoted = stretch_note(section, args)
+    notes += quoted
+    if quoted:
+        stretch += f"; the stored report of the test says \"{STRETCH_QUOTE.rstrip('.')}\" (P1 is the stretched scoring)"
     section["tables"].append({
         "caption": "This design, with its whole circuit family left out of training (error score: lower is closer to PDNSim)",
         "header": ["Method", "Error score as compared in the test", "Networks without stretching"], "rows": rows,
@@ -520,23 +613,22 @@ def irdrop_scores(section, args, key):
     section["sentences"].append(
         "The error score is the average squared difference from PDNSim times 1,000. Closest first on this design, as "
         "compared in the test: " + ", ".join(f"{name} {value * 1000:.1f}" for value, name in sorted(scores)) + ".")
-    section["sentences"] += overall
-    return width, blur
+    section["sentences"] += overall[1:]
+    return width, blur, [overall[0], f"{stretch}."]
 
 
 def stretch_note(section, args) -> list:
     path = os.path.join(args.experiments_dir, "symmetric_eval_report.html")
-    quote = "The P1 comparisons therefore say little about the unscaled models."
     reason = "per-design rescaling (P1) raises the median error of both networks"
     if not os.path.isfile(path):
         return []
     with open(path) as f:
         summary = html.unescape(f.read())
-    if quote not in summary or reason not in summary:
+    if STRETCH_QUOTE not in summary or reason not in summary:
         return []
     section["sources"].append(path)
     return ["The stored report of the test records that stretching raises the middle error of both networks over all "
-            f"designs, and says: \"{quote}\" (P1 is its name for the stretched scoring.)"]
+            f"designs, and says: \"{STRETCH_QUOTE}\" (P1 is its name for the stretched scoring.)"]
 
 
 def irdrop_overall(analysis: dict) -> list:
@@ -607,7 +699,7 @@ def thermal_unscored(section, report, features, labels, checkpoint, out_dir):
     section.update(status="partial", reason="this design has no HotSpot reference, so nothing can be scored")
     section["missing"] = [f"file {labels}"]
     section["sources"] += [features, checkpoint]
-    section["sentences"].append("There is no HotSpot heat reference for this design, so no map here is scored.")
+    section["headline"] = "There is no HotSpot heat reference for this design, so no heat map here is scored."
     if out_dir is None:
         section["sentences"].append("The demo subcommand shows the saved model's unscored map.")
         return section
@@ -690,38 +782,59 @@ def fill_thermal(section, args, report, torch, key, checkpoint):
         "The error score is the average squared difference from the HotSpot simulation times 1,000, after each map is "
         "stretched to run from its own coolest to its own hottest point. Lower is closer.")
     section["sentences"].append(f"On this design the saved model's error score is {errors['saved model'] * 1000:.1f}.")
+    blur_caveats = [THERMAL_LIMITS[2]]
     if "blur" in maps:
         section["sentences"].append(
             f"A plain blur of the estimated power map, using no neural network (blur width {width:g} map cells, {how}), "
             f"scores {errors['blur'] * 1000:.1f}.")
+        chosen_on = ""
         if key in train:
-            section["sentences"].append("This design was among those used to choose the blur width, so the blur's "
-                                        "score here is not a test either.")
+            chosen_on = "this design helped choose the blur width, so this is not a test of the blur"
+            blur_caveats.append("This design was among those used to choose the blur width, so the blur's score here is "
+                                "not a test either.")
         elif report.circuit(key) in {report.circuit(k) for k in train}:
-            section["sentences"].append("The same circuit built another way was among the designs used to choose the "
-                                        "blur width.")
-        section["sentences"].append(
-            comparison_text("the blur", errors["blur"], "the saved model", errors["saved model"], "HotSpot"))
+            chosen_on = "the same circuit built another way helped choose the blur width"
+            blur_caveats.append("The same circuit built another way was among the designs used to choose the blur width.")
+        section["headline"] = thermal_headline(errors["blur"], errors["saved model"], chosen_on)
         lower = sum(
             report.error(report.rescale(gaussian_filter(estimates[k], width)), truths[k])
             < report.error(report.rescale(saved[k]), truths[k]) for k in estimates)
-        section["sentences"].append(f"The blur has lower error than the saved model on {lower} of {len(estimates)} designs.")
+        # visible, not folded: without it the headline reads as a one-design result
+        blur_caveats.insert(0, f"This is not only this design: the blur has lower error than the saved model on {lower} of "
+                               f"{len(estimates)} designs.")
     else:
         section.update(status="partial", reason="no blur comparison")
-        section["sentences"].append(blur_note)
+        section["headline"] = (
+            f"On this design the saved model's error score against HotSpot is {errors['saved model'] * 1000:.1f}, with no "
+            "blur to compare it with (lower is closer; the saved model has no training record).")
+        blur_caveats.append(blur_note)
+    section["limits"] = [" ".join(THERMAL_LIMITS[:2]), " ".join(blur_caveats)]
     if "power model" in maps:
-        section["sentences"].append(f"The model that also gets the power map scores {errors['power model'] * 1000:.1f}.")
-        family_sentences(section, args, report.circuit(key))
+        section["limits"] += [
+            f"The model that also gets the power map scores {errors['power model'] * 1000:.1f}: "
+            f"{GROUP_CAPTION.get(group, NO_RECORD)}.",
+            family_sentence(section, args, report.circuit(key)),
+        ]
     else:
         section.update(status="partial", reason="no power-map model comparison")
-        section["sentences"].append(power_note)
+        section["limits"].append(power_note)
 
 
-def family_sentences(section, args, family):
+def thermal_headline(blur_error: float, saved_error: float, chosen_on: str) -> str:
+    finding = comparison_text("a plain blur of the power map", blur_error, "the saved model", saved_error, "HotSpot")
+    qualifiers = ["lower is closer", "HotSpot is fed the same power map as the blur"]
+    if chosen_on:
+        qualifiers.append(chosen_on)
+    if saved_error <= blur_error:
+        qualifiers.append("the saved model has no training record")
+    return (f"{finding[:-1]} (error {blur_error * 1000:.1f} for the blur, {saved_error * 1000:.1f} for the saved model; "
+            f"{'; '.join(qualifiers)}).")
+
+
+def family_sentence(section, args, family) -> str:
     path = os.path.join(args.experiments_dir, "family_holdout.json")
     if not os.path.isfile(path):
-        section["lead"].append("No stored test with whole circuit families left out was found.")
-        return
+        return "No stored test with whole circuit families left out was found."
     with open(path) as f:
         stored = json.load(f)
     try:
@@ -732,14 +845,13 @@ def family_sentences(section, args, family):
         family_text = (f"{medians['net'] * 1000:.1f} for the network and {medians['blur'] * 1000:.1f} for the blur")
         overall_text = (f"{overall['net'] * 1000:.1f} for the network and {overall['blur'] * 1000:.1f} for the blur")
     except KeyError as e:
-        section["lead"].append(f"The stored family test lacks the field {e}, so it is not shown.")
-        return
+        return f"The stored family test lacks the field {e}, so it is not shown."
     outcome = {
         "DO NOT make it the default": "did not pass the rule set in advance for making it the default",
         "MAKE IT THE DEFAULT CANDIDATE": "passed the rule set in advance for considering it as the default",
     }.get(decision, f"has the recorded decision: {decision}")
     section["sources"].append(path)
-    section["lead"].append(
+    return (
         "In a separate test, networks of this kind were retrained with a whole circuit family left out each time. For "
         f"this design's family ({family}, {count} designs) the middle error score was {family_text}; over all {total} "
         f"designs it was {overall_text}. That network {outcome}.")
@@ -752,10 +864,11 @@ def section_text(section: dict) -> str:
     lines = [section["title"], f"status: {section['status']}"]
     if section["reason"]:
         lines.append(f"reason: {section['reason']}")
-    lines += section["sentences"] + section["lead"]
-    for box in section["boxes"]:
-        lines.append(box["heading"])
-        lines += [f"  - {item}" for item in box["items"]]
+    if section["headline"]:
+        lines.append(section["headline"])
+    lines.append("Read this with it")
+    lines += [f"  - {item}" for item in section["limits"]]
+    lines += section["sentences"]
     for table in section["tables"]:
         lines.append(table["caption"])
         lines.append("  " + " | ".join(table["header"]))
@@ -773,7 +886,8 @@ body{background:#fff;color:#111;font:20px/1.55 system-ui,sans-serif;max-width:70
 h1{font-size:2rem;line-height:1.25}h2{font-size:1.5rem;margin:2.2rem 0 .5rem;border-top:3px solid #222;padding-top:1rem}
 .badge{font-size:.9rem;font-weight:700;border:2px solid;border-radius:1rem;padding:.1rem .7rem;margin-left:.6rem;white-space:nowrap}
 .shown{color:#0b5d1e}.partial{color:#7a4b00}.unavailable{color:#8b1a1a}
-.not,.box{border:2px solid #444;border-radius:10px;padding:.4rem 1.2rem;margin:1rem 0;background:#f6f5f2}
+.headline{font-size:1.15rem}code{font-size:.85em;background:#eee;padding:0 .25rem;overflow-wrap:anywhere}
+.not,.summary{border:2px solid #444;border-radius:10px;padding:.4rem 1.2rem;margin:1rem 0;background:#f6f5f2}
 .maps{display:grid;grid-template-columns:repeat(auto-fit,minmax(14rem,1fr));gap:1rem}
 figure{margin:0}figure img{width:100%;max-width:24rem;image-rendering:pixelated}figcaption{font-size:.95rem;line-height:1.35}
 .scale{height:1rem;width:22rem;max-width:100%;border-radius:3px;background:linear-gradient(90deg,#000004,#420a68,#932667,#dd513a,#fca50a,#fcffa4)}
@@ -784,38 +898,60 @@ summary{cursor:pointer;font-weight:700}.sources{font-size:.8rem;overflow-wrap:an
 """
 
 
-def section_html(section: dict) -> str:
+def serve_command(platform: str, design: str) -> str:
+    return f"python3 util/ml/congestion/research.py serve --design {platform}/{design}"
+
+
+def link_hint(command: str) -> str:
+    return f"If a link does not open, run `{command}` and use the address it prints."
+
+
+def links_html(links: dict, command: str) -> str:
+    esc = html.escape
+    before, quoted, after = link_hint(command).split("`")
+    items = "".join(f"<li><a href='{esc(href)}'>{esc(label)}</a>: {esc(about)}.</li>"
+                    for label, (href, about) in links.items())
+    return (f"<h3>Longer reports on this computer</h3><p>{esc(before)}<code>{esc(quoted)}</code>{esc(after)}</p>"
+            f"<ul>{items}</ul>")
+
+
+def section_html(section: dict, command: str) -> str:
     esc = html.escape
     status = section["status"]
     badge = "unavailable" if status == "not available" else status
     parts = [f"<section><h2>{esc(section['title'])}<span class='badge {badge}'>{esc(status)}</span></h2>"]
     if section["reason"]:
         parts.append(f"<p><strong>Why: {esc(section['reason'])}.</strong></p>")
+    if section["headline"]:
+        parts.append(f"<p class='headline'><strong>{esc(section['headline'])}</strong></p>")
     if section["images"]:
         figures = "".join(
             f"<figure><img alt='{esc(name)}' src='data:image/png;base64,{data}'><figcaption>{esc(name)}</figcaption></figure>"
             for name, data in section["images"].items())
-        lead = "".join(f"<p><strong>{esc(s)}</strong></p>" for s in section["lead"])
-        parts.append(f"<div class='maps'>{figures}</div>{lead}<p>Colour scale for all maps (each map is stretched on its "
+        parts.append(f"<div class='maps'>{figures}</div><p>Colour scale for all maps (each map is stretched on its "
                      "own):</p><div class='scale'></div><div class='ends'><span>lowest</span><span>highest</span></div>")
-    parts += [f"<p>{esc(s)}</p>" for s in section["sentences"]]
-    for box in section["boxes"]:
-        items = "".join(f"<li>{esc(i)}</li>" for i in box["items"])
-        parts.append(f"<div class='box'><p><strong>{esc(box['heading'])}</strong></p><ul>{items}</ul></div>")
     for table in section["tables"]:
         head = "".join(f"<th>{esc(h)}</th>" for h in table["header"])
         rows = "".join("<tr>" + "".join(f"<td>{esc(c)}</td>" for c in row) + "</tr>" for row in table["rows"])
         parts.append(f"<div class='wide'><table><caption>{esc(table['caption'])}</caption><tr>{head}</tr>{rows}</table></div>")
-        parts += [f"<p>{esc(n)}</p>" for n in table.get("notes", [])]
-    if section["detail"]:
-        body = "".join(f"<p>{esc(t)}</p>" for t in section["detail"])
-        parts.append(f"<details><summary>Technical detail</summary>{body}</details>")
+    parts.append("<p><strong>Read this with it</strong></p><ul>"
+                 + "".join(f"<li>{esc(t)}</li>" for t in section["limits"]) + "</ul>")
+    background = section["sentences"] + [n for t in section["tables"] for n in t.get("notes", [])] + section["detail"]
+    if background:
+        body = "".join(f"<p>{esc(t)}</p>" for t in background)
+        parts.append(f"<details><summary>More detail</summary>{body}</details>")
     if section["links"]:
-        links = "".join(f"<li><a href='{esc(href)}'>{esc(label)}</a></li>" for label, href in section["links"].items())
-        parts.append(f"<p>More on this machine:</p><ul>{links}</ul>")
-    parts.append("<p><strong>Limits of this section</strong></p><ul>"
-                 + "".join(f"<li>{esc(t)}</li>" for t in section["limits"]) + "</ul></section>")
+        parts.append(links_html(section["links"], command))
+    parts.append("</section>")
     return "".join(parts)
+
+
+def summary_html(sections: list) -> str:
+    esc = html.escape
+    lines = "".join(
+        f"<li><strong>{esc(s['title'])}:</strong> {esc(s['headline'] or s['status'] + ': ' + s['reason'] + '.')}</li>"
+        for s in sections)
+    return f"<div class='summary'><p><strong>In short</strong></p><ul>{lines}</ul></div>"
 
 
 def build_page(platform: str, design: str, sections: list) -> str:
@@ -834,9 +970,77 @@ def build_page(platform: str, design: str, sections: list) -> str:
         "<div class='not'><p><strong>What this is not</strong></p><ul>",
         "".join(f"<li>{esc(t)}</li>" for t in NOT_THIS),
         "</ul></div>",
-        "".join(section_html(s) for s in sections),
+        summary_html(sections),
+        "".join(section_html(s, serve_command(platform, design)) for s in sections),
         f"<h2>Data sources</h2><ul class='sources'>{rows}</ul></body></html>",
     ])
+
+
+def served_file(root: str, url_path: str):
+    """The file under root that a request path names, or None when it names nothing inside root."""
+    relative = urllib.parse.unquote(urllib.parse.urlsplit(url_path).path).lstrip("/")
+    if "\0" in relative:
+        return None
+    root = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(root, relative))
+    if os.path.isdir(path):
+        path = os.path.realpath(os.path.join(path, "index.html"))
+    inside = os.path.commonpath([root, path]) == root
+    return path if inside and os.path.isfile(path) else None
+
+
+def make_server(root: str, port: int) -> http.server.ThreadingHTTPServer:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        # Only do_GET exists, so every other method is answered with "not implemented".
+        def do_GET(self):
+            path = served_file(root, self.path)
+            if path is None:
+                self.send_error(404)
+                return
+            with open(path, "rb") as f:
+                self.send_response(200)
+                kind = mimetypes.guess_type(path)[0] or "text/plain"
+                self.send_header("Content-Type", f"{kind}; charset=utf-8" if kind.startswith("text/") else kind)
+                self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+                self.end_headers()
+                shutil.copyfileobj(f, self.wfile)
+
+    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def open_server(root: str, port):
+    if port is not None:
+        return make_server(root, port)
+    try:
+        return make_server(root, DEFAULT_PORT)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        return make_server(root, 0)
+
+
+def run_serve(args) -> int:
+    if args.design:
+        platform, design = parse_design(args.design)
+        pages = [os.path.join(args.experiments_dir, "demo", f"{platform}_{design}", "index.html")]
+        if not os.path.isfile(pages[0]):
+            print(f"No demo page at {pages[0]}. Run first: "
+                  f"python3 util/ml/congestion/research.py demo --design {args.design}")
+            return 2
+    else:
+        pages = sorted(glob.glob(os.path.join(args.experiments_dir, "demo", "*", "index.html")))
+        if not pages:
+            print("No demo page yet. Run first: python3 util/ml/congestion/research.py demo --design platform/design")
+            return 2
+    with open_server(args.experiments_dir, args.port) as server:
+        for page in pages:
+            print(f"Open http://127.0.0.1:{server.server_address[1]}/{os.path.relpath(page, args.experiments_dir)}")
+        print("Only this machine can reach it. Press Ctrl+C to stop.", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("Stopped.")
+    return 0
 
 
 def run_demo(args, platform: str, design: str) -> int:
@@ -853,6 +1057,7 @@ def run_demo(args, platform: str, design: str) -> int:
     for s in sections:
         print(f"{s['title']}: {s['status']}" + (f" ({s['reason']})" if s["reason"] else ""))
     print(f"Page -> {page}")
+    print(link_hint(serve_command(platform, design)))
     return 0
 
 
@@ -909,6 +1114,9 @@ def parse_args(argv=None):
             p.add_argument("--out-dir", default=None, help="default <experiments-dir>/demo/<platform>_<design>")
             p.add_argument("--run-docker", action="store_true",
                            help="run the electromigration analysis in Docker when none is stored")
+    p = sub.add_parser("serve", parents=[common], help="show the demo page and its links to this machine's browser")
+    p.add_argument("--design", help="platform/design whose demo page address to print")
+    p.add_argument("--port", type=int, default=None, help=f"default {DEFAULT_PORT}, or a free port when that is taken")
     return ap.parse_args(argv)
 
 
@@ -916,6 +1124,8 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     if args.command == "list":
         return run_list(args)
+    if args.command == "serve":
+        return run_serve(args)
     platform, design = parse_design(args.design)
     if args.command == "demo":
         return run_demo(args, platform, design)

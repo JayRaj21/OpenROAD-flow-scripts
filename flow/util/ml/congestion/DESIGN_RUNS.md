@@ -95,6 +95,22 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 — Demo page tidied; dead links explained and a `serve` command added
+
+**Why the links were dead.** The browser here is snap Firefox, which cannot read
+hidden folders, and this worktree is under `~/.treehouse`. Opening the page
+handed Firefox a single-file copy (`/run/user/<uid>/doc/...`), so every relative
+link pointed at nothing although the files exist. New `research.py serve`
+shows the experiments folder at a 127.0.0.1 address (read only, Ctrl+C stops
+it); links checked through it return 200 (nangate45/gcd 8/8).
+
+**Tidy-up.** Each track now has one generated headline, its pictures or tables,
+at most four visible caveats and a folded "More detail"; caveats that change how
+a number reads stay visible (tested). The blur-beats-saved-model count (30 of 30)
+was folded by the builder and moved back into view by me. The sky130hd EM
+caveats are still long. Tests `test_research.py` 41. Not independently
+reviewed: checked by tests, a screenshot and me.
+
 ### 2026-12-03 (result) — `research.py`: one entry script with a demo page
 
 Built, independently reviewed, one correction round (checked by tests, a

@@ -1,13 +1,17 @@
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.parse
+import urllib.request
 from unittest import mock
 
 import numpy as np
@@ -71,6 +75,22 @@ def ranking(a2_status="not computed", limits=False, name=DESIGN):
             "undefined": [],
         }
     return result
+
+
+def part(page, title):
+    return re.search(rf"<section><h2>{re.escape(title)}<.*?</section>", page, re.S).group(0)
+
+
+def visible(markup):
+    return re.sub(r"<details>.*?</details>", "", markup, flags=re.S)
+
+
+def bullets(section):
+    return re.findall(r"<li>(.*?)</li>", re.search(r"Read this with it</strong></p><ul>(.*?)</ul>", section).group(1))
+
+
+def headline(section):
+    return re.search(r"<p class='headline'><strong>(.*?)</strong></p>", section).group(1)
 
 
 def digest(folder):
@@ -137,7 +157,9 @@ class ThermalTests(Case):
         self.add_data()
         self.add_default_model()
         text = self.sentences()
-        self.assertIn("the blur is closer to HotSpot than the saved model", text)
+        self.assertIn("a plain blur of the power map is closer to HotSpot than the saved model (error ", text)
+        self.assertNotIn("the saved model is closer", text)
+        self.assertIn("HotSpot is fed the same power map as the blur", text)
         self.assertIn("lower error than the saved model on 3 of 3 designs", text)
         self.assertIn("because no usable training record was found", text)
 
@@ -150,8 +172,9 @@ class ThermalTests(Case):
             np.savez(os.path.join(self.data, f"{key}_thermal_labels.npz"),
                      thermal_map=compare_thermal_report.rescale(pred))
         text = self.sentences()
-        self.assertIn("the saved model is closer to HotSpot than the blur", text)
-        self.assertNotIn("the blur is closer", text)
+        self.assertIn("the saved model is closer to HotSpot than a plain blur of the power map (error ", text)
+        self.assertNotIn("blur of the power map is closer", text)
+        self.assertIn("the saved model has no training record).", text)
         self.assertIn("lower error than the saved model on 0 of 3 designs", text)
 
     def captions(self):
@@ -187,9 +210,23 @@ class ThermalTests(Case):
         self.assertIn("status: shown", text)
         self.assertIn("(this design was not used to train it or to choose a version): error", self.captions())
         self.assertNotIn("used to choose the blur width, so", text)
-        self.assertLess(self.page().index("did not pass the rule"), self.page().index("Colour scale"))
+        self.assertIn("did not pass the rule", visible(part(self.page(), research.THERMAL_TITLE)))
         self.assertIn("did not pass the rule", text)
         self.assertIn("8.0 for the network and 7.0 for the blur", text)
+
+    def test_thermal_caveats_stay_visible(self):
+        self.add_data()
+        self.add_default_model()
+        self.add_power_model([KEY, *OTHERS], [])
+        self.captions()
+        shown = visible(part(self.page(), research.THERMAL_TITLE))
+        self.assertLessEqual(len(bullets(shown)), 4)
+        for caveat in ("is fed the same power map", "not degrees", "has no training record",
+                       "used to choose the blur width, so", "trained on this design, so not a test.",
+                       "family left out each time", "8.0 for the network and 7.0 for the blur", "did not pass the rule"):
+            self.assertIn(caveat, " ".join(bullets(shown)), caveat)
+        self.assertIn("is closer to HotSpot", headline(shown))
+        self.assertIn(f"<strong>{research.THERMAL_TITLE}:</strong> {headline(shown)}</li>", self.page())
 
     def test_missing_label_is_a_clean_message(self):
         self.add_data(labels=False)
@@ -218,7 +255,7 @@ class ThermalTests(Case):
 
 
 class IRDropTests(Case):
-    def store_scores(self, verdict="Indistinguishable", drop=None, blur_error=None):
+    def store_scores(self, verdict="Indistinguishable", drop=None, blur_error=None, constant=0.04):
         """Blur width and score come from the real baseline code, so the page has to reproduce them."""
         keys, x, targets = symmetric_eval.load_track_arrays("irdrop", self.data)
         scores, sigmas = symmetric_eval.baseline_results(
@@ -229,18 +266,18 @@ class IRDropTests(Case):
         runs = [{"track": "irdrop", "arch": arch, "fold": "gcd", "frac": 1.0,
                  "designs": {KEY: {"P1": {"heldout_mse": mse}, "P0": {"heldout_mse": raw}}}}
                 for arch, mse, raw in (("unet32", 0.3, 0.021), ("unet32", 0.5, 0.023), ("fno", 0.01, 0.033))]
-        constant = [{"label": f"{a} {pp} vs const_mean", "verdict": "Indistinguishable", "verdict_rank_waived": waived,
+        versus_constant = [{"label": f"{a} {pp} vs const_mean", "verdict": "Indistinguishable", "verdict_rank_waived": waived,
                      "wins": wins, "n": 30}
                     for pp, waived, wins in (("P1", "Worse", 5), ("P0", "Indistinguishable", 14))
                     for a in ("unet32", "fno")]
         stored = {
             "runs": runs,
-            "baselines": {"irdrop": {"blur_sel|P1": blur, "const_mean|P0": {KEY: {"heldout_mse": 0.04}}}},
+            "baselines": {"irdrop": {"blur_sel|P1": blur, "const_mean|P0": {KEY: {"heldout_mse": constant}}}},
             "baseline_sigmas": {"irdrop": sigmas},
             "analysis": {
                 "S2": {"irdrop": {"main": [{"label": f"{a} P1 vs blur_sel|P1", "verdict": verdict, "n": 30}
                                            for a in ("unet32", "fno")]}},
-                "S3": {"comparisons": constant},
+                "S3": {"comparisons": versus_constant},
             },
         }
         if drop:
@@ -251,6 +288,38 @@ class IRDropTests(Case):
             f.write("Context: per-design rescaling (P1) raises the median error of both networks. "
                     "The P1 comparisons therefore say little about the unscaled models.")
         return blur[KEY]["heldout_mse"], sigmas["blur_sel|P1"]["gcd"]
+
+    def irdrop_page(self):
+        self.assertEqual(self.run_cli("demo", extra=["--out-dir", self.out])[0], 0)
+        return visible(part(self.page(), research.IRDROP_TITLE))
+
+    def test_irdrop_caveats_stay_visible(self):
+        self.add_data()
+        self.store_scores()
+        shown = self.irdrop_page()
+        self.assertLessEqual(len(bullets(shown)), 4)
+        text = " ".join(bullets(shown))
+        for caveat in ("No model clearly beats a blur, and none is shown to beat a constant guess.",
+                       "but not the constant guess, and on this design stretching raised the error of 1 of 2",
+                       "say little about the unscaled models", "not a measurement of a real chip", "not volts",
+                       "No trained IR-drop model on this machine, so no model prediction is shown.",
+                       "not from a model file on this machine"):
+            self.assertIn(caveat, text, caveat)
+        self.assertIn("constant guess error 40.0", headline(shown))
+
+    def test_irdrop_headline_follows_the_scores(self):
+        # Stored fixture: U-Net 400 and FNO 10 stretched; 22 and 33 unstretched.
+        self.add_data()
+        cases = (
+            (0.001, "a constant guess (the same value everywhere) is closer to PDNSim than either network, with or "
+                    "without stretching"),
+            (1.0, "both networks are closer to PDNSim than a constant guess, with or without stretching"),
+            (0.04, "only the Fourier neural operator is closer to PDNSim than a constant guess when the network maps "
+                   "are stretched as in the test, but both networks are closer to PDNSim than a constant guess without"),
+        )
+        for constant, finding in cases:
+            self.store_scores(constant=constant)
+            self.assertIn(f"In the stored scores for this design, {finding}", headline(self.irdrop_page()), constant)
 
     def test_pictured_blur_reproduces_the_stored_score(self):
         self.add_data()
@@ -318,19 +387,55 @@ class EMTests(Case):
         row = re.search(r"<tr><td>Via currents between each pair[^<]*</td><td>([^<]*)</td>", self.page())
         self.assertEqual(row.group(1), "not computed")
 
-    def test_limit_conditions_share_the_headline_block(self):
-        self.add_ranking(ranking("pass", limits=True, name="sky130hd/gcd"), "sky130hd_gcd_base")
+    def em_page(self, result, design=DESIGN):
+        platform, name = design.split("/")
+        self.add_ranking(result, f"{platform}_{name}_base")
+        self.assertEqual(self.run_cli("demo", design, ["--out-dir", self.out])[0], 0)
+        return visible(part(self.page(), research.EM_TITLE))
+
+    def test_limit_conditions_stay_visible(self):
+        os.makedirs(os.path.join(self.experiments, "em"))
         with open(os.path.join(self.experiments, "em", "overview.html"), "w") as f:
             f.write("")
-        self.assertEqual(self.run_cli("demo", "sky130hd/gcd", ["--out-dir", self.out])[0], 0)
-        block = re.search(r"<div class='box'>(.*?)</div>", self.page()).group(1)
-        for part in ("carries 50% of its limit", "0 of 4 compared", "limits are for 90 °C only", "at 105 °C",
-                     "At 105 °C (an estimate), or if the via limit is meant per via group, some can be over (below).",
-                     "Per cut: each hole", "Per via group: all the holes", "met5 wires",
-                     "current would need to rise 2 times", "(balance check): pass"):
-            self.assertIn(part, block)
+        shown = self.em_page(ranking("not computed", limits=True, name="sky130hd/gcd"), "sky130hd/gcd")
+        self.assertLessEqual(len(bullets(shown)), 4)
+        for text in ("0 of 4 compared", "default switching activity and vias read per cut",
+                     "but at 105 °C (an estimate), or if the via limit is meant per via group, some can be over",
+                     "not every layer was compared", "balance check: not computed",
+                     "not a manufacturing approval check"):
+            self.assertIn(text, headline(shown))
+        for text in ("only compares pieces within this design", "not a manufacturing approval check",
+                     "limits are for 90 °C only", "cell library at 25 °C", "at 105 °C the highest use",
+                     "an estimate, not part of the technology file", "compared per cut",
+                     "in a real group the edge holes carry more", "meant per via group, the number of vias",
+                     "Not compared: met5 wires", "links from the grid into the cells", "alternating current",
+                     "Switching activity is assumed", "carries 50% of its limit",
+                     "current would need to rise 2 times", "(balance check): not computed."):
+            self.assertIn(text, " ".join(bullets(shown)), text)
         self.assertNotIn("overview.html", self.page())
         self.assertNotIn("v33", self.page())
+
+    def test_limit_headline_follows_the_counts(self):
+        result = ranking("pass", limits=True)
+        result["limits"]["per_layer"] = [{"n_units": 4, "n_over": 3}]
+        shown = headline(self.em_page(result))
+        self.assertIn("3 of 4 compared wires and vias are over", shown)
+        self.assertIn(", and also at 105", shown)
+        self.assertIn("balance check: pass", shown)
+
+    def test_headline_without_limits_follows_the_ranking(self):
+        result = ranking("pass")
+        result["units"][1].update(layer="via9", j_ma_cm2=7.5)
+        shown = self.em_page(result)
+        self.assertIn("0.5 on wires (met1) and 7.5 on vias (via9)", headline(shown))
+        self.assertIn("within this design only; no current limit is applied)", headline(shown))
+        self.assertNotIn("balance check", " ".join(bullets(shown)))
+
+    def test_uncomputed_balance_check_stays_visible_without_limits(self):
+        shown = self.em_page(ranking("not computed"))
+        self.assertIn("balance check: not computed", headline(shown))
+        self.assertIn("(balance check): not computed.", " ".join(bullets(shown)))
+        self.assertIn("not a manufacturing approval check", " ".join(bullets(shown)))
 
     def test_limit_box_does_not_pass_an_uncomputed_balance_check(self):
         self.add_ranking(ranking("not computed", limits=True))
@@ -343,7 +448,7 @@ class EMTests(Case):
         result["limits"]["derated"][0]["n_over"] = 0
         result["limits"]["per_array"]["n_over"] = 0
         self.add_ranking(result)
-        self.assertNotIn("over (below)", self.run_cli("em")[1])
+        self.assertNotRegex(self.run_cli("em")[1], r"some (are|can be) over")
 
     def test_only_the_as_designed_run_of_this_design_is_accepted(self):
         changes = ({"net": "VSS"}, {"supply": "quad"}, {"activity_scale": 2.0}, {"name": "nangate45/aes"},
@@ -409,6 +514,9 @@ class EMTests(Case):
         popen.assert_not_called()
         self.assertEqual(code, 0)
         self.assertIn(f"em_ranking.py --dir {folder}", text)
+        self.add_data()
+        self.assertEqual(self.run_cli("demo", extra=["--out-dir", self.out])[0], 0)
+        self.assertIn(f"em_ranking.py --dir {folder}", visible(part(self.page(), research.EM_TITLE)))
 
     def test_no_docker_is_a_clean_message(self):
         with mock.patch.object(research.shutil, "which", return_value=None):
@@ -496,6 +604,108 @@ class DemoTests(Case):
         self.assertEqual(rows["sky130hd/gcd"], ["-", "-", "-", "-", "yes", "-"])
         self.assertIn("checkpoint irdrop_best.pt: missing", text)
         self.assertIn("docker installed: no", text)
+
+
+class ServeTests(Case):
+    def start(self):
+        server = research.make_server(self.experiments, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 10)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def status(self, server, path, method="GET"):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+        try:
+            connection.request(method, path)
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def put(self, path, text="x"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_binds_the_loopback_address_only(self):
+        self.assertEqual(self.start().server_address[0], "127.0.0.1")
+
+    def test_nothing_outside_the_experiments_folder_is_served(self):
+        secret = os.path.join(self.root, "secret.txt")
+        self.put(secret, "SECRET")
+        self.put(os.path.join(self.root, "experiments-other", "a.txt"), "SECRET")
+        self.put(os.path.join(self.experiments, "ok.html"), "fine")
+        os.symlink(secret, os.path.join(self.experiments, "link.txt"))
+        os.symlink(self.root, os.path.join(self.experiments, "linkdir"))
+        os.makedirs(os.path.join(self.experiments, "folder"))
+        os.symlink(secret, os.path.join(self.experiments, "folder", "index.html"))
+        server = self.start()
+        self.assertEqual(self.status(server, "/ok.html"), (200, b"fine"))
+        for path in ("/../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/folder/../../secret.txt",
+                     "/" + secret, "/%2F" + secret.lstrip("/"), "/../experiments-other/a.txt", "/link.txt",
+                     "/linkdir/secret.txt", "/folder/", "/folder", "/", "/%00", "/missing"):
+            code, body = self.status(server, path)
+            self.assertEqual(code, 404, path)
+            self.assertNotIn(b"SECRET", body, path)
+
+    def test_only_get_is_answered(self):
+        self.put(os.path.join(self.experiments, "ok.html"))
+        server = self.start()
+        for method in ("HEAD", "POST", "PUT", "DELETE"):
+            self.assertEqual(self.status(server, "/ok.html", method)[0], 501, method)
+        self.assertEqual(os.listdir(self.experiments), ["ok.html"])
+
+    def test_every_link_on_the_page_is_served(self):
+        self.add_data()
+        self.add_ranking(ranking("pass"))
+        em = os.path.join(self.experiments, "em")
+        for name in (f"{KEY}/report.html", f"{KEY}_act2/report.html", f"{KEY}_bumps35s17.5/report.html",
+                     "compare_gcd_supply/compare.html", "overview.html"):
+            self.put(os.path.join(em, name))
+        self.put(os.path.join(em, "compare_gcd_supply", "compare.json"), json.dumps({"reference": f"em/{KEY}"}))
+        code, printed = self.run_cli("demo")
+        self.assertEqual(code, 0, printed)
+        command = f"python3 util/ml/congestion/research.py serve --design {DESIGN}"
+        self.assertIn(f"If a link does not open, run `{command}` and use the address it prints.", printed)
+        server = self.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/demo/nangate45_gcd/index.html"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            page = response.read().decode()
+        self.assertIn(f"<code>{command}</code>", visible(page))
+        links = re.findall(r"href='([^']*)'", page)
+        self.assertEqual(len(links), 5)
+        for link in links:
+            with urllib.request.urlopen(urllib.parse.urljoin(url, link), timeout=10) as response:
+                self.assertEqual(response.status, 200, link)
+        for about in re.findall(r"</a>(.*?)</li>", page):
+            self.assertRegex(about, r"^: \w.+\.$")
+
+    def serve(self, extra=()):
+        with mock.patch.object(research.http.server.ThreadingHTTPServer, "serve_forever",
+                               side_effect=KeyboardInterrupt):
+            return self.run_cli("serve", extra=extra)
+
+    def test_serve_prints_the_page_address_and_builds_nothing(self):
+        code, text = self.serve(["--port", "0"])
+        self.assertEqual(code, 2)
+        self.assertIn("Run first: python3 util/ml/congestion/research.py demo --design nangate45/gcd", text)
+        self.assertEqual(os.listdir(self.experiments), [])
+        self.put(os.path.join(self.experiments, "demo", "nangate45_gcd", "index.html"))
+        code, text = self.serve(["--port", "0"])
+        self.assertEqual(code, 0, text)
+        self.assertRegex(text, r"Open http://127\.0\.0\.1:\d+/demo/nangate45_gcd/index\.html")
+
+    def test_a_taken_default_port_gives_a_free_one(self):
+        self.put(os.path.join(self.experiments, "demo", "nangate45_gcd", "index.html"))
+        taken = self.start().server_address[1]
+        with mock.patch.object(research, "DEFAULT_PORT", taken):
+            code, text = self.serve()
+        self.assertEqual(code, 0, text)
+        self.assertNotIn(f":{taken}/", text)
+        self.assertIn("http://127.0.0.1:", text)
 
 
 if __name__ == "__main__":
