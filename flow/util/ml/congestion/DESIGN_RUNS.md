@@ -95,6 +95,25 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — sky130hd limits: the two-run design failed; next route and its rules (written before trying it)
+
+With currents from the unmodified design and the circuit from a run with the
+no-liberty cells destroyed, gcd's balance check FAILS (met1-met2 signed sum
+0.9614): destroying instances moves rail nodes, so the two runs' keys stop
+matching. ibex, aes and riscv32i stop in `em_solve` on a few tiny negative
+loads. (All builder-reported, unreviewed.) The two-run design is dropped.
+
+**Next route, no safeguard loosened.** Probe: a generated stub liberty giving
+the no-liberty masters (tap, filler) zero power, written to the output folder,
+so one run on the unchanged design does everything. Accept it only if
+`write_pg_spice` then succeeds AND em.rpt, power_report.txt and ir_report.txt
+numbers are identical to the plain run without the stub. If it does not, or a
+design's solve is still refused (negative loads), that design is published with
+the balance check "not computed" (never a pass), with the reason, and the
+unsigned via sum shown as information. The `em_solve` load guard stays as it is.
+The user has asked to finish this before other work; the branch is a research
+result and a demo.
+
 ### 2026-12-02 — sky130hd limit comparison: probe results and a revised plan (written before building)
 
 The first plan's P1 stopped the build: `write_pg_spice` fails with `map::at` on
