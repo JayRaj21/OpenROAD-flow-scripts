@@ -95,6 +95,40 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-02 — Electromigration, sky130hd current-limit comparison: plan and acceptance checks (written before building)
+
+**Purpose.** For the first time, compare power-grid currents with published
+limits: `platforms/sky130hd/lef/sky130_fd_sc_hd.tlef` gives
+`DCCURRENTDENSITY AVERAGE` at Tj = 90 C (met1/met2 2.8, met3/met4 6.8, met5
+10.17 mA/um of width; mcon 0.36, via 0.29, via2 and via3 0.48, via4 2.49 mA per
+via). li1 has no limit.
+
+**Definitions.** Wire usage = current / (width x limit per um); thickness plays
+no part. Via usage = current / (cuts x limit per via), reading "per via" as per
+minimum-size cut with equal sharing (a cut of another size is reported as
+undefined, not scaled). "Over" is usage above 1; "near" is 0.5 to 1 (a judgment
+call). No temperature derating: the limits hold at 90 C only and the power
+library is at 25 C. VDD, as-designed supply, default activity.
+
+**Probes first** (stop on failure): P1 extraction runs on sky130hd gcd; P2
+resistances: wire R must equal sheet resistance x length / width within 1%, and
+every via R above zero (the via layers have no RESISTANCE in the LEF; source
+setRC.tcl only if needed and only if wire R then still holds); P3 via matching
+at least 99%, no duplicates, signed balance check passes (duplicates would mean
+one row per cut: stop); P4 layer names (li1 and met1 share a trailing digit,
+which would confuse layer ordering); P5 supply points where expected. Also check
+whether OpenROAD offers its own limit check to compare against.
+
+**Acceptance (a failure is reported, never adjusted).** Parsed limits equal the
+file's ten values; two hand-checked units match; via matching and balance checks
+pass per design; nangate45 ranking.json, report.html and the overview page are
+byte-identical before and after.
+
+**Not claimed.** Not signoff, no lifetimes; links to cells and cell metal not
+checked; activity not simulated; supply is PDNSim's model; equal cut sharing
+assumed; DC average at 90 C only, no AC/RMS, no Blech. "Nothing over the limit"
+does not mean safe.
+
 ### 2026-12-02 — Overview page: plain-language notes in place of quoted comparison sentences
 
 `em_overview.py` no longer quotes the comparison tool's sentences (which used
