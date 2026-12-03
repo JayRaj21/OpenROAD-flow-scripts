@@ -346,7 +346,7 @@ def thermal_section(doc, thermal):
              "stretched to run from its own lowest to its own highest value. Error is the mean squared difference times "
              "1,000; lower is closer.")
     doc.text("Known gap: the three ihp-sg13g2 designs received no cell-type weighting (their cell names are not "
-             "recognised), so 3 of the 30 use plain cell area. The effect has not been measured; fixing it is planned.",
+             "recognised), so 3 of the 30 use plain cell area. Four other designs (the ibex builds on asap7, nangate45, sky130hd and sky130hs) each miss one cell out of thousands. Neither effect has been measured; fixing it is planned.",
              color=ACCENT)
     example = sorted(split["test_keys"])[0]
     maps = thermal["maps"][example]

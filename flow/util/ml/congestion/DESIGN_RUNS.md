@@ -95,6 +95,52 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 — Cell-weighting fix and thermal rerun: plan and decision rules (written before any data is regenerated)
+
+**Correction to the review entry below.** The gap touches SEVEN designs, not
+three: ihp-sg13g2 aes, gcd, riscv32i (sg13g2_dfrbpq_1, 562 / 35 / 1056
+instances; the other IHP names listed appear in no netlist) and ONE latch each
+in asap7 (DLLx1), nangate45 (DLL_X1), sky130hd and sky130hs (dlxtn_1) ibex.
+Four of the nine circuit families are touched. No IR-drop result uses the
+affected `current_density_proxy`.
+
+**Fix.** Keep classifying by name; add the missing fragments; Liberty files used
+only by a new test: a weight may only rise from 1, only for cells Liberty marks
+as flip-flop, latch or clock gate; both copies of the function must agree.
+
+**Safety.** Back up data, checkpoints and experiments outside the repo with
+checksums. New data in `experiments/cellfix/data/`, new checkpoints in
+`checkpoints/power_cellfix/`, new results under `experiments/cellfix/`.
+Existing files are not touched; promoting the new results needs the user's
+approval. Use the existing local image (never rebuild or pull).
+
+**Controls (a failure stops the work).** The old-versus-rebuilt power grids
+differ for exactly the 7 designs and match exactly for 23. The fixed extractor
+reproduces the stored arrays of nangate45 gcd and gf180 aes; the OLD extractor
+reproduces ihp-sg13g2 gcd; the family test's gate on old data and old shipped
+checkpoint passes (GPU reproducibility). Arrays are compared, not file hashes.
+Training must be on the GPU (no silent CPU fallback).
+
+**Reruns, in order.** (1) power model, seed 0, 200 epochs, and the integration
+comparison; (2) the family-by-family test; (3) input-normalisation V1/V2
+thermal runs, then the power-input experiment. Not rerun, with reason: superseded
+evaluations (symmetric, architecture sweeps, readiness, Laplacian), everything
+IR drop and electromigration, the placement loop.
+
+**Readouts and rules, fixed now.**
+- Per affected design, old vs new: max relative change of the power grid; error
+  x1000, Pearson and Spearman between rescaled heat maps; peak-to-peak C; how far
+  the hottest cell moved. Prediction: the 3 IHP designs change visibly; the 4
+  ibex designs change by under 0.01 in error x1000.
+- "Blur beats the saved model on 30 of 30": holds only if still 30.
+- Integration table: descriptive (one seed, one split).
+- Family test: same R1/R2 rules; the conclusion changes only if the decision
+  flips from "do not make it the default".
+- Power-map effect: the conclusion changes if any Q1 or Q2 verdict label
+  changes.
+- Report any fold where the chosen blur width is no longer 8.
+Seeds, epochs, margins and rules are unchanged.
+
 ### 2026-12-03 — Standalone PDF summary, and a correction to the IR-drop count
 
 New `report_pdf.py` writes `experiments/report/research_summary.pdf` (9 pages,
