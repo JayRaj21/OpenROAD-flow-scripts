@@ -95,6 +95,37 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-04 (result) — EM advice report built; the first widening advice was wrong and is corrected
+
+`reliability/em_advise.py` (tests 26; 573 in all) writes `advice.html/json` next
+to a sky130hd run. Advice only: no design is changed and no recommendation has
+been tried. On aes: 95 met4-met5 vias at 50% or more of their limit (worst
+74.9%); 105 C estimate 117-302%; 311 vias over if the limit is per group; met1
+and met4 straps below the near line (31.6%, 11.4%). On gcd: 3 vias, worst 59.4%.
+
+**Found by independent review (one correction round, then checked by tests and
+by me).** The first version advised widening met4 to 2.78 um for two via cuts;
+the reviewer built the grid with pdngen and got ONE cut: both via overhangs must
+fit, so BOTH straps need at least 3.02 um (met4 or met5: 2 cuts; both: 4). The
+reviewer's eight width combinations are now a test fixture. Above 3 um met4
+spacing rises from 0.3 to 0.4 um; DRC was not checked. Also fixed: missing
+commands for the reference run; the baseline.
+
+**Baseline.** The aes logs are in the main checkout, whose `6_final.def` is
+byte-identical to this worktree's. aes ALREADY FAILS setup timing (worst slack
+-0.169 ns, total -1.29 ns, 21 violations), so for it "no new violations" means
+no worse than that; gcd also fails setup (-1.8 ns, 85). Hold, slew, capacitance,
+fan-out, DRC and antenna are clean on aes. Grid connectivity and VSS IR drop are
+not checked. "No unit newly over its limit" can only be a count, since unit ids
+change with the grid.
+
+**Clustering.** On aes the busiest met4 column (11 near vias) is within what
+chance gives; the bottom met5 row (14, chance 95th percentile 11) is above it,
+and any link to local load is a guess.
+
+**Next (not started).** Phase 2: an unchanged reference run and one grid change
+on a copy (`em_ref`, `em_<name>`), judged by the user's no-new-violations rule.
+
 ### 2026-12-04 — EM advice report (phase 1 of the fix loop): plan and acceptance checks (written before building)
 
 **Goal.** `reliability/em_advise.py` reads an existing sky130hd EM run and writes

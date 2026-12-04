@@ -92,6 +92,17 @@ exists here: it shows PDNSim's map, a blur of where the cells are, and stored
 scores. Say with it: on `nangate45/gcd` and `sky130hd/gcd` a constant guess
 scores closer than either IR-drop network.
 
+## Fix advice (sky130hd only, advice only)
+
+```bash
+python3 util/ml/congestion/reliability/em_advise.py --dir util/ml/congestion/experiments/em/sky130hd_aes_base \
+    --flow-dir <flow folder of the checkout that built the design>
+```
+
+Writes `advice.html` beside the run: the most stressed wires and vias grouped by
+cause, fixes and fallbacks, what must not get worse, and what cannot be judged.
+It changes no design and **no recommendation has been tried**.
+
 ## One standalone PDF
 
 ```bash
