@@ -95,6 +95,39 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-04 — EM advice report (phase 1 of the fix loop): plan and acceptance checks (written before building)
+
+**Goal.** `reliability/em_advise.py` reads an existing sky130hd EM run and writes
+a local page listing the most stressed wires and vias, grouped by cause, with
+fixes and fallbacks. It changes no design and verifies nothing; every
+recommendation is untested.
+
+**User's rule for later phases:** no fix counts if it introduces new violations
+(DRC, antenna, grid connectivity, setup/hold, slew/cap/fan-out, routing
+completion, worse IR drop, any unit newly over its limit). A check that cannot
+be run means "unverified", never passed.
+
+**Facts found by planning.** For aes there are no logs or reports in this
+worktree, so there is NO violation baseline (phase 2 must rebuild an unchanged
+reference). Every met5 node is a supply point, so supply-point crowding cannot be
+judged and via4 currents reflect the supply model as much as the design. Only
+VDD was analysed. ORFS does not check grid connectivity
+(`check_power_grid` is commented out). The grid is set by
+`platforms/sky130hd/pdn.tcl` (met4 and met5 straps 1.6 um; a single 0.8 um via4
+cut per crossing); a change would use a copied PDN file and `PDN_TCL`, never an
+edit under `platforms/`.
+
+**Groups.** E1 top-layer via near its limit; E2 vias where the reading of the
+limit (per cut or per group) decides; E3 met1 rail and E4 met4 strap near limit;
+and a list of what cannot be judged. Arithmetic such as "four cuts sharing the
+current equally" is labelled a best case. No lifetime, IR-drop size or heat
+claims.
+
+**Acceptance.** On sky130hd aes: worst via 74.9%; 95 units at 50% or more, all in
+E1; 105 C estimate 117-302%; 311 over if the limit is per group; every baseline
+item "unverified". Recomputed usage must reproduce the ranking's own limit
+figures, or the script stops. gcd: 3 units at 50% or more, worst 59.4%.
+
 ### 2026-12-03 — Cell-weighting rerun adopted (user approved)
 
 The corrected data for the 7 designs (labels and power estimates, 14 files), the
