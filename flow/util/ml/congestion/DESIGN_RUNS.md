@@ -95,6 +95,50 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 (result) — Cell weighting fixed and thermal results rerun: no pre-registered conclusion changes
+
+Name fragments added to `_cell_power_weight` (both copies); new
+`test_cell_power_weight.py` checks them against the Liberty files (reviewer's
+own parse of 11,734 cells: weights only rise from 1 and only on flip-flops,
+latches and clock gates). `family_holdout_eval.py` and `power_input_eval.py`
+gained path options (defaults unchanged). 547 tests pass. Independently
+reviewed; no fault found. Nothing existing was overwritten: new data in
+`experiments/cellfix/`, new model in `checkpoints/power_cellfix/`, backup in
+`~/orfs_thermal_backups/pre_cellfix_2026-12-03/`.
+
+**Controls passed:** only the 7 designs differ (23 array-equal); fixed and old
+extractors reproduce stored arrays; GPU gate; power-input gate 36/36 bit-identical.
+An automatic NVIDIA driver update installed at 15:18 during training; the family
+test finished before it, the bit-identity gate compared across it and passed.
+
+**Pre-registered readouts.** Labels: the 3 IHP designs changed visibly (error
+x1000 between old and new heat maps 2.6 aes, 2.4 gcd, 9.3 riscv32i), the 4 ibex
+designs by under 0.001 (prediction held). Blur beats the saved model on 30 of 30
+(unchanged). Family test: "DO NOT make it the default" (unchanged); all-design
+medians x1000 network / blur / linear 3.94 / 2.67 / 2.70 -> 4.15 / 2.67 / 2.70.
+Power-map effect: all Q1 and Q2 verdicts unchanged. Blur width 8 everywhere.
+
+**Descriptive result that moved a lot, and why it should not be cited.** In the
+one-seed integration comparison the retrained power model's median went from
+1.84 to 4.91 on the 5 never-used designs (blur 4.61) and from 1.11 to 4.13 on all
+30 (blur 2.67). The cause is which epoch was kept: validation on 4 designs is
+noisy and picked epoch 33 (old run: 107). The same run's last epoch gives 0.69 on
+all 30 and 1.85 on the 5 (reviewer's evaluation), and the OLD model on the new
+labels gives 1.17 and 1.85. So that table depends on checkpoint selection and is
+not evidence for or against the network; neither the old "1.8 vs 4.6" nor the new
+figure should be quoted. The pre-registered selection rule was not changed.
+Five-seed results show a modest degradation (family-test mean of seed medians
+3.70 -> 4.50). Honest statement: the power-map network is not shown to beat the
+blur.
+
+**Not done.** Promotion of the new data, model and results to the canonical
+places (needs the user's approval). Until then README, PDF and demo show the old
+numbers and the old gap caveat. The 7 designs' IR-drop label files in
+`experiments/cellfix/data/` are old copies (their `current_density_proxy`, read
+only by an old diagnostic, is stale). New summaries omit two old-data reference
+lines. The IR-drop proxy and the 0.0127 and "about 20 to about 2" figures were
+not rerun.
+
 ### 2026-12-03 — Cell-weighting fix and thermal rerun: plan and decision rules (written before any data is regenerated)
 
 **Correction to the review entry below.** The gap touches SEVEN designs, not

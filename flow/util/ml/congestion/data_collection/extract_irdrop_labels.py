@@ -50,8 +50,8 @@ from openroad import Design, Tech
 # Duplicated from extract_thermal_labels.py's _cell_power_weight — same
 # convention (clock/sequential cells dissipate more current per unit area
 # than combinational logic), kept as a separate copy here since the two
-# extractors are independent, additive tracks and extract_thermal_labels.py
-# must not be modified.
+# extractors are independent, additive tracks. tests/test_cell_power_weight.py
+# checks that the two copies agree.
 _CLOCK_WEIGHT = 5.0
 _SEQUENTIAL_WEIGHT = 3.0
 _MACRO_WEIGHT = 2.0
@@ -69,6 +69,8 @@ _CLOCK_NAME_TOKENS = (
     "clkand",
     "clkor",
     "clkmux",
+    "lgcp",
+    "dlclkp",
 )
 _SEQUENTIAL_NAME_TOKENS = (
     "dff",
@@ -81,6 +83,30 @@ _SEQUENTIAL_NAME_TOKENS = (
     "dfstp",
     "sdlxtp",
     "sdfxtp",
+    "sg13g2_df",
+    "sg13g2_sdf",
+    "sg13g2_dlh",
+    "sg13g2_dll",
+    "dlxtn",
+    "dlxbn",
+    "dlxbp",
+    "dlrtn",
+    "dlrbp",
+    "dlrbn",
+    "dfrbp",
+    "dfxbp",
+    "dfsbp",
+    "dfbbp",
+    "dfbbn",
+    "dfrtn",
+    "dlh_x",
+    "dll_x",
+    "tlat",
+    "dhlx",
+    "dllx",
+    "sdfh",
+    "sdfl",
+    "__lat",
 )
 
 

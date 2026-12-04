@@ -54,5 +54,24 @@ class TestWiring(unittest.TestCase):
         self.assertEqual(pie.q1_label("Indistinguishable"), "no demonstrated effect")
 
 
+class TestPathOptions(unittest.TestCase):
+    def test_defaults_are_the_original_paths(self):
+        args = pie.parse_args(["--stage", "analyze"])
+        self.assertEqual(
+            (args.data_dir, args.out, args.base_runs, args.symmetric, args.summary, args.report),
+            (pie.DATA_DIR, pie.DEFAULT_OUT, pie.ine.DEFAULT_OUT, pie.se.DEFAULT_OUT, pie.SUMMARY, pie.REPORT),
+        )
+
+    def test_every_path_can_be_redirected(self):
+        args = pie.parse_args(
+            ["--stage", "analyze", "--data-dir", "d", "--out", "o", "--base-runs", "b",
+             "--symmetric", "", "--summary", "s", "--report", "r"]
+        )
+        self.assertEqual(
+            (args.data_dir, args.out, args.base_runs, args.symmetric, args.summary, args.report),
+            ("d", "o", "b", "", "s", "r"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -42,5 +42,24 @@ class TestDecision(unittest.TestCase):
         self.assertTrue(fh.decide(better, {**fine, "full": (1.25, 1.0)})[1])
 
 
+class TestPathOptions(unittest.TestCase):
+    def test_defaults_are_the_original_paths(self):
+        args = fh.parse_args(["--stage", "gate"])
+        self.assertEqual(
+            (args.data_dir, args.out, args.summary, args.report, args.shipped, args.readiness),
+            (fh.DATA_DIR, fh.OUT, fh.SUMMARY, fh.REPORT, fh.SHIPPED, fh.READINESS),
+        )
+
+    def test_every_path_can_be_redirected(self):
+        args = fh.parse_args(
+            ["--stage", "gate", "--data-dir", "d", "--out", "o", "--summary", "s",
+             "--report", "r", "--shipped", "c", "--readiness", ""]
+        )
+        self.assertEqual(
+            (args.data_dir, args.out, args.summary, args.report, args.shipped, args.readiness),
+            ("d", "o", "s", "r", "c", ""),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

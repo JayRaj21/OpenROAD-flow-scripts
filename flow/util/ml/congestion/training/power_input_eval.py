@@ -136,7 +136,7 @@ def odb_for(key: str) -> str:
 
 
 def stage_repro(args, payload):
-    keys = sorted(f[: -len("_thermal_labels.npz")] for f in os.listdir(DATA_DIR) if f.endswith("_thermal_labels.npz"))
+    keys = sorted(f[: -len("_thermal_labels.npz")] for f in os.listdir(args.data_dir) if f.endswith("_thermal_labels.npz"))
     with tempfile.TemporaryDirectory() as work:
         os.chmod(work, 0o777)
         with open(os.path.join(work, "designs.txt"), "w") as f:
@@ -158,7 +158,7 @@ def stage_repro(args, payload):
             if not os.path.exists(path):
                 errors[k] = None
                 continue
-            new, old = np.load(path), load_power(k)
+            new, old = np.load(path), load_power(k, args.data_dir)
             same_shape = new.shape == old.shape
             errors[k] = float(np.max(np.abs(new - old)) / np.max(np.abs(old))) if same_shape else None
     bad = {k: e for k, e in errors.items() if e is None or e > 1e-5}
@@ -171,9 +171,9 @@ def stage_repro(args, payload):
 
 def stage_gate(args, payload):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    with open(ine.DEFAULT_OUT) as f:
+    with open(args.base_runs) as f:
         stored = {ine.run_key(r): r for r in json.load(f)["runs"]}
-    train_ds, eval_ds = load_datasets("V1")
+    train_ds, eval_ds = load_datasets("V1", args.data_dir)
     folds = [f for f in _make_family_folds(eval_ds.keys) if f["name"] in ine.GATE_FOLDS]
     matched = checked = 0
     for seed in ine.GATE_SEEDS:
@@ -196,7 +196,7 @@ def stage_train(args, payload):
     done = {ine.run_key(r) for r in payload["runs"]}
     n_new = 0
     for variant in BASE_OF:
-        train_ds, eval_ds = load_datasets(variant)
+        train_ds, eval_ds = load_datasets(variant, args.data_dir)
         folds = _make_family_folds(eval_ds.keys)
         for seed in ine.SEEDS:
             for arch in se.NEURAL:
@@ -261,12 +261,10 @@ def q2_label(verdict):
 
 
 def stage_analyze(args, payload):
-    with open(ine.DEFAULT_OUT) as f:
+    with open(args.base_runs) as f:
         runs = json.load(f)["runs"] + payload["runs"]
-    with open(se.DEFAULT_OUT) as f:
-        sym = json.load(f)
-    keys, x, targets = se.load_track_arrays(TRACK, DATA_DIR)
-    power = [load_power(k) for k in keys]
+    keys, x, targets = se.load_track_arrays(TRACK, args.data_dir)
+    power = [load_power(k, args.data_dir) for k in keys]
     free, sigmas = power_baselines(x, power, targets, keys, _make_family_folds(keys))
     families = se.families_of(keys)
 
@@ -291,8 +289,11 @@ def stage_analyze(args, payload):
             cells = [(se.median_of(net(arch, variant, pp), "mse"), se.median_of(net(arch, variant, pp), "rho")) for pp in ("P0", "P1")]
             table.append((f"{arch} {variant}", cells))
     free_rows = [(name, (se.median_of(base(name), "mse"), se.median_of(base(name), "rho"))) for name in free]
-    old_ridge = se.free_series(sym["baselines"], TRACK, "ridge_mm|P1")
-    free_rows.append(("ridge_mm|P1 (no power map)", (se.median_of(old_ridge, "mse"), se.median_of(old_ridge, "rho"))))
+    if args.symmetric:
+        with open(args.symmetric) as f:
+            sym = json.load(f)
+        old_ridge = se.free_series(sym["baselines"], TRACK, "ridge_mm|P1")
+        free_rows.append(("ridge_mm|P1 (no power map)", (se.median_of(old_ridge, "mse"), se.median_of(old_ridge, "rho"))))
     emit("## Median MSE (median Spearman): P0 | P1")
     for name, cells in table:
         emit(f"{name}: " + " | ".join(f"{m:.5f} ({r:.3f})" for m, r in cells))
@@ -308,8 +309,8 @@ def stage_analyze(args, payload):
     q2 = se.run_comparisons(specs, families, len(ine.SEEDS), emit)
 
     payload["baselines"], payload["analysis"] = free, {"q1": q1, "q2": q2}
-    se.write_summary(SUMMARY, lines)
-    with open(REPORT, "w") as f:
+    se.write_summary(args.summary, lines)
+    with open(args.report, "w") as f:
         per_design = {}
         for _, key, is_net in CHART_ROWS:
             series = net(*key.split(), "P1") if is_net else base(key)
@@ -474,11 +475,20 @@ def build_html(table, free_rows, q1, q2, split):
     )
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=["repro", "gate", "train", "analyze"], required=True)
     ap.add_argument("--out", default=DEFAULT_OUT)
-    args = ap.parse_args()
+    ap.add_argument("--data-dir", default=DATA_DIR)
+    ap.add_argument("--base-runs", default=ine.DEFAULT_OUT, help="input_norm_eval runs holding V1/V2")
+    ap.add_argument("--symmetric", default=se.DEFAULT_OUT, help="Source of the ridge_mm row; '' drops it")
+    ap.add_argument("--summary", default=SUMMARY)
+    ap.add_argument("--report", default=REPORT)
+    return ap.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     payload = load_out(args.out)
     {"repro": stage_repro, "gate": stage_gate, "train": stage_train, "analyze": stage_analyze}[args.stage](args, payload)
     se.save_out(args.out, payload)

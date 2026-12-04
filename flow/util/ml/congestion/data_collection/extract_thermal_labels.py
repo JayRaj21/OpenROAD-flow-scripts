@@ -168,6 +168,8 @@ _CLOCK_NAME_TOKENS = (
     "clkand",
     "clkor",
     "clkmux",
+    "lgcp",
+    "dlclkp",
 )
 _SEQUENTIAL_NAME_TOKENS = (
     "dff",
@@ -180,6 +182,30 @@ _SEQUENTIAL_NAME_TOKENS = (
     "dfstp",
     "sdlxtp",
     "sdfxtp",
+    "sg13g2_df",
+    "sg13g2_sdf",
+    "sg13g2_dlh",
+    "sg13g2_dll",
+    "dlxtn",
+    "dlxbn",
+    "dlxbp",
+    "dlrtn",
+    "dlrbp",
+    "dlrbn",
+    "dfrbp",
+    "dfxbp",
+    "dfsbp",
+    "dfbbp",
+    "dfbbn",
+    "dfrtn",
+    "dlh_x",
+    "dll_x",
+    "tlat",
+    "dhlx",
+    "dllx",
+    "sdfh",
+    "sdfl",
+    "__lat",
 )
 # Note: sky130's "sky130_fd_sc_hd__*" prefix contains "fd_" in every cell name
 # (standard-cell library tag, unrelated to flip-flops) — a bare "fd_"/"_fd_"
@@ -193,9 +219,9 @@ def _cell_power_weight(master_name: str, is_block: bool) -> float:
     and whether it's a hard macro (master.isBlock()). Macros get their own
     weight regardless of name; standard cells are classified by name substring.
 
-    Known gap: ihp-sg13g2 names (sg13g2_dfrbpq_1, sg13g2_dlhq_1, clock gate
-    sg13g2_lgcp_1) match no token, so those designs get plain cell area. Some
-    sky130 (dfxbp, dfrbp, dlclkp) and nangate45 (DLH_X1) names are missed too.
+    Flip-flop, latch and clock-gate names that used to match no token (all of
+    ihp-sg13g2, some on other platforms) were added on 2026-12-03;
+    tests/test_cell_power_weight.py checks the tokens against Liberty.
     """
     if is_block:
         return _MACRO_WEIGHT

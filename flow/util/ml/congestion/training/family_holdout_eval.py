@@ -100,27 +100,27 @@ def score_designs(model, data_dir, keys, device):
     return out
 
 
-def load_out():
-    if os.path.exists(OUT):
-        with open(OUT) as f:
+def load_out(path):
+    if os.path.exists(path):
+        with open(path) as f:
             return json.load(f)
     return {"runs": [], "gate": None}
 
 
-def stage_gate(payload, device):
+def stage_gate(args, payload, device):
     start = time.time()
-    model, info = train_one(DATA_DIR, set(), 0, device)
-    shipped = torch.load(SHIPPED, map_location="cpu")
+    model, info = train_one(args.data_dir, set(), 0, device)
+    shipped = torch.load(args.shipped, map_location="cpu")
     mine = {k: v.cpu() for k, v in model.state_dict().items()}
     same = mine.keys() == shipped.keys() and all(torch.equal(mine[k], shipped[k]) for k in mine)
     payload["gate"] = {"pass": bool(same), "best_epoch": info["best_epoch"], "wall_s": time.time() - start}
     print(payload["gate"])
 
 
-def stage_train(payload, device):
+def stage_train(args, payload, device):
     if not (payload["gate"] or {}).get("pass"):
         raise SystemExit("G-repro has not passed")
-    keys = list(PowerThermalDataset(DATA_DIR).keys)
+    keys = list(PowerThermalDataset(args.data_dir).keys)
     done = {(r["fold"], r["seed"]) for r in payload["runs"]}
     n = 0
     for seed in SEEDS:
@@ -129,13 +129,13 @@ def stage_train(payload, device):
                 continue
             held = set(fold["held_out"])
             start = time.time()
-            model, info = train_one(DATA_DIR, held, seed, device)
+            model, info = train_one(args.data_dir, held, seed, device)
             assert not held & set(info["train_keys"] + info["val_keys"]), "held-out design leaked"
             payload["runs"].append(
                 {"fold": fold["name"], "seed": seed, "wall_s": time.time() - start, **info,
-                 "designs": score_designs(model, DATA_DIR, held, device)}
+                 "designs": score_designs(model, args.data_dir, held, device)}
             )
-            se.save_out(OUT, payload)
+            se.save_out(args.out, payload)
             n += 1
             if n % 9 == 0:
                 print(f"{n} new runs (seed {seed} done)", flush=True)
@@ -192,10 +192,10 @@ def decide(verdicts, group_medians):
     return r1, r2, r1 and r2
 
 
-def stage_analyze(payload):
+def stage_analyze(args, payload):
     runs = payload["runs"]
-    keys, x, targets = se.load_track_arrays("thermal", DATA_DIR)
-    power = [load_power_estimate(power_path(os.path.join(DATA_DIR, f"{k}_features.npz"))) for k in keys]
+    keys, x, targets = se.load_track_arrays("thermal", args.data_dir)
+    power = [load_power_estimate(power_path(os.path.join(args.data_dir, f"{k}_features.npz"))) for k in keys]
     net = series_from_runs(runs, "P1")
     raw_out = series_from_runs(runs, "P0")
     if len(net) != len(keys) or any(len(e["mse"]) != len(SEEDS) for e in net.values()):
@@ -245,8 +245,8 @@ def stage_analyze(payload):
     ]
     emit("network median by seed: " + ", ".join(f"{v:.2f}" for v in seed_medians))
     raw_unet = None
-    if os.path.exists(READINESS):
-        with open(READINESS) as f:
+    if args.readiness and os.path.exists(args.readiness):
+        with open(args.readiness) as f:
             old = [r for r in json.load(f)["runs"] if r["arch"] == "unet32" and r["protocol"] == "lofo"]
         per = {}
         for r in old:
@@ -258,8 +258,8 @@ def stage_analyze(payload):
 
     payload["analysis"] = {"verdicts": verdicts, "comparisons": comps, "table": table, "per_family": per_family,
                            "r1": r1, "r2": r2, "decision": decision, "seed_medians": seed_medians}
-    se.write_summary(SUMMARY, lines)
-    with open(REPORT, "w") as f:
+    se.write_summary(args.summary, lines)
+    with open(args.report, "w") as f:
         f.write(build_html(table, per_family, comps, r1, r2, ready, lines))
     print("\n".join(lines))
 
@@ -334,19 +334,29 @@ def build_html(table, per_family, comps, r1, r2, ready, lines):
     )
 
 
-def main():
+def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=["gate", "train", "analyze"], required=True)
-    args = ap.parse_args()
+    ap.add_argument("--data-dir", default=DATA_DIR)
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--summary", default=SUMMARY)
+    ap.add_argument("--report", default=REPORT)
+    ap.add_argument("--shipped", default=SHIPPED, help="Checkpoint the gate must reproduce")
+    ap.add_argument("--readiness", default=READINESS, help="Stored raw U-Net runs; '' skips that line")
+    return ap.parse_args(argv)
+
+
+def main():
+    args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    payload = load_out()
+    payload = load_out(args.out)
     if args.stage == "gate":
-        stage_gate(payload, device)
+        stage_gate(args, payload, device)
     elif args.stage == "train":
-        stage_train(payload, device)
+        stage_train(args, payload, device)
     else:
-        stage_analyze(payload)
-    se.save_out(OUT, payload)
+        stage_analyze(args, payload)
+    se.save_out(args.out, payload)
 
 
 if __name__ == "__main__":
