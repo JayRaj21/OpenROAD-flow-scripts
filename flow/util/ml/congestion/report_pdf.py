@@ -345,33 +345,28 @@ def thermal_section(doc, thermal):
              "by cell type, at a fixed 10 W per square millimetre; not a power analysis). Maps are compared after each is "
              "stretched to run from its own lowest to its own highest value. Error is the mean squared difference times "
              "1,000; lower is closer.")
-    doc.text("Known gap: the three ihp-sg13g2 designs received no cell-type weighting (their cell names are not "
-             "recognised), so 3 of the 30 use plain cell area. Four other designs (the ibex builds on asap7, nangate45, sky130hd and sky130hs) each miss one cell out of thousands. Neither effect has been measured; fixing it is planned.",
-             color=ACCENT)
+    doc.text("The cell-type weighting was missing on seven designs until 3 December 2026. These figures use the corrected "
+             "data; the conclusions drawn below did not change.", color=ACCENT)
     example = sorted(split["test_keys"])[0]
     maps = thermal["maps"][example]
     doc.images([(maps["truth"], "HotSpot (reference)"),
                 (maps["saved"], f"Saved network, no power map: {errors[example]['saved']:.1f}"),
-                (maps["blur"], f"Blur of the power map, no network: {errors[example]['blur']:.1f}"),
-                (maps["power"], f"Network given the power map: {errors[example]['power']:.1f}")])
-    doc.text(f"Example: {example.replace('_base', '')}, chosen by rule (first in alphabetical order of the designs never "
-             "used to train the power-map network). In the pictures, bright is hotter and dark is cooler.", size=8.4, color=MUTED)
-    groups = (("test_keys", "Never used to train the power-map network"), ("val_keys", "Used to choose its saved version"),
-              ("train_keys", "Used to train it"))
+                (maps["blur"], f"Blur of the power map, no network: {errors[example]['blur']:.1f}")], height=1.75)
+    doc.text(f"Example: {example.replace('_base', '')}, chosen by rule (first in alphabetical order of the designs outside "
+             "the training split). In the pictures, bright is hotter and dark is cooler.", size=8.4, color=MUTED)
     rows = []
-    for key, name in groups + (("all", "All designs"),):
+    for key, name in (("test_keys", "Outside the training split"), ("val_keys", "Validation split"),
+                      ("train_keys", "Training split (the blur width was chosen here)"), ("all", "All designs")):
         members = list(errors) if key == "all" else split[key]
         rows.append([f"{name} ({len(members)})"] + [f"{statistics.median(errors[d][m] for d in members):.1f}"
-                                                    for m in ("saved", "power", "blur")])
-    doc.table(["Designs", "Saved network", "With power map", "Blur"], rows, [46, 18, 18, 18],
-              caption=f"Middle (median) error. Blur width {thermal['width']:g} map cells, chosen on the training designs. "
-                      "This is one training run; most rows are training data; of the 5 never-used designs 4 have the same "
-                      "circuit in training and the network beat the blur on only 3. The family test below is the fair test.")
-    doc.table(["Design", "Saved network", "With power map", "Blur"],
-              [[d.replace("_base", "")] + [f"{errors[d][m]:.1f}" for m in ("saved", "power", "blur")]
-               for d in sorted(split["test_keys"])], [46, 18, 18, 18],
-              caption="The designs never used to train the power-map network, one by one. Most have the same circuit, on "
-                      "another technology, in training.")
+                                                    for m in ("saved", "blur")])
+    lower = sum(e["blur"] < e["saved"] for e in errors.values())
+    doc.table(["Designs", "Saved network", "Blur"], rows, [60, 20, 20],
+              caption=f"Middle (median) error. Blur width {thermal['width']:g} map cells. The blur is closer than the saved "
+                      f"network on {lower} of {len(errors)} designs. The saved network has no training record.")
+    doc.text("A single before-and-after comparison with a network that is also given the power map is deliberately left "
+             "out: its score depends heavily on which saved copy of the model is kept, which is chosen on only 4 designs, "
+             "so it is not evidence either way. The test below is the fair comparison.", size=8.8, color=MUTED)
     analysis = load(os.path.join(HERE, "experiments", "family_holdout.json"))["analysis"]
     rows = [[name, str(row[0])] + [f"{row[1][m] * 1000:.1f}" for m in ("net", "blur", "linear")]
             for name, row in analysis["table"].items()]
@@ -389,7 +384,8 @@ def thermal_section(doc, thermal):
         ["Does scaling the inputs matter?", "It roughly halves the U-Net's error and removes FNO's lead.", "Reviewed"],
         ["Was the first blur baseline fair?", "No, it was mis-scaled. Conclusions built on it were withdrawn.", "Reviewed"],
         ["Where does the power-map gain come from?", "Mostly from the map itself: with scaled and blurred inputs but no "
-         "map, error stayed near 20 against about 2 with it (5 designs).", "Reviewer's own runs, not repeated"],
+         "map, error stayed near 20 against about 2 with it (5 designs, before the weighting fix).", "Reviewer's own runs, "
+         "not repeated"],
     ], [34, 48, 18])
 
 
@@ -575,10 +571,10 @@ def closing(doc):
     doc.text("Review repeatedly caught wrong statements, which is why the conditions above are spelled out: a mis-scaled "
              "blur baseline; a wrong account of how power enters two designs; a bump study that could not measure what it "
              "was meant to; a blur picture that was not the one scored; and, most recently, missing cell-type weighting on "
-             "one technology (found; not yet fixed).")
+             "seven designs (since fixed and the thermal results rerun).")
     doc.heading("Next steps")
     doc.bullets([
-        "Redo the three ihp-sg13g2 designs with correct cell weighting and rerun the thermal analyses.",
+        "Choose which saved model to keep on more than four designs, so single-run comparisons are stable.",
         "Compare the electromigration results with an established or open-source tool.",
         "Include the links from the grid to the cells; use real switching activity; model the short-wire (Blech) effect.",
         "Better thermal references from a per-cell power analysis, and an IR-drop model given current information.",

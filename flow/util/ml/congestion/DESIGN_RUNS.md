@@ -95,6 +95,25 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-03 — Cell-weighting rerun adopted (user approved)
+
+The corrected data for the 7 designs (labels and power estimates, 14 files), the
+retrained power model (as the pre-registered rule picked it, best epoch 33) and
+the family-test and power-input results replaced the canonical files. Old copies:
+`experiments/archive_pre_cellfix/`, `checkpoints/power_pre_cellfix/`, plus the
+outside backup. Each copy was verified; nothing deleted. `input_norm_eval.json`
+was NOT replaced (the rerun covered only V1/V2 thermal), so
+`power_input_eval.py --stage gate` with default paths now compares new data with
+old-data runs and will fail; use `--base-runs
+experiments/cellfix/input_norm_thermal.json`. IR-drop files were left alone.
+
+PDF, demo and README updated: the one-run power-model comparison is no longer
+presented as evidence (it depends on the kept epoch); the family test is the fair
+comparison. `thermal_compare_report.html` was rebuilt and still shows that
+model's numbers; the README says not to read them as evidence. Earlier entries of
+this log keep the old numbers. 547 tests pass. The wording changes were checked
+by me, tests and a page render, not by an independent reviewer.
+
 ### 2026-12-03 (result) — Cell weighting fixed and thermal results rerun: no pre-registered conclusion changes
 
 Name fragments added to `_cell_power_weight` (both copies); new

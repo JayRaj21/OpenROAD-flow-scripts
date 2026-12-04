@@ -35,7 +35,7 @@ raw-input model has no training record to rebuild it from.
 |---|---|
 | HotSpot | An external heat simulator. It makes the thermal labels. |
 | PDNSim | OpenROAD's power-grid analysis (`analyze_power_grid`). |
-| Power estimate | Cell area weighted by cell type, scaled to a fixed 10 W/mm^2. It is not a power analysis. HotSpot gets this same map. **Gap:** the three ihp-sg13g2 designs got no cell-type weighting (their cell names are not recognised), so 3 of the 30 designs use plain cell area. |
+| Power estimate | Cell area weighted by cell type, scaled to a fixed 10 W/mm^2. It is not a power analysis. HotSpot gets this same map. (The weighting was missing on seven designs until 2026-12-03; fixed, data and results rerun.) |
 | Blur | A Gaussian smoothing of an input map. It needs no training. |
 | U-Net, FNO | Two kinds of neural network. |
 | Error | Mean squared error against the simulator's map. Lower is better. |
@@ -146,17 +146,18 @@ python3 $C/inference/compare_thermal_report.py \
 
 This one is not just a page of stored results: it loads both checkpoints, runs
 them, and needs `torch`. It shows HotSpot beside the saved raw-input model, a power-input model and a plain
-blur. On 5 designs the new model never saw, the median error x1000 was 54.5,
-1.8 and 4.6.
-Say: "One training run, five designs, and four of them have the same circuit in
-training. HotSpot was given the same map that the new model and the blur use."
+blur.
+Say: "Do not read the power-input model's numbers on this page as evidence: they
+depend heavily on which epoch was kept, chosen on four designs. What holds is
+that the blur beats the saved model on all 30 designs. HotSpot was given the same
+map that the power-input model and the blur use."
 
 **4. The follow-up that reverses the hope.** Open
 `$C/experiments/family_holdout_report.html`.
 
 Say: "On circuits with no relative in training, the network did not beat the
-blur or a linear model. It is not the default. This test was not independently
-reviewed."
+blur or a linear model. It is not the default. Its numbers were reproduced by an
+independent reviewer on 2026-12-03."
 
 **5. IR-drop.** Open `$C/experiments/input_norm_eval_report.html` (IR-drop
 section). The blur comparison is not on this page; it is in the DESIGN_RUNS.md
@@ -325,19 +326,19 @@ prediction to 0..1 first, and **x1000** is rescaled MSE times 1000. Medians.
 | Does FNO beat the U-Net? | At first yes, with raw inputs. Under equal rescaling the error lead is not shown. | unscaled, then rescaled | Reviewed | 2026-10-01 (later); 2026-11-03 Symmetric result |
 | Does normalising inputs matter? | Yes for the U-Net (0.0422 to 0.0146 with added blur channels). FNO's lead goes away. | unscaled | Reviewed | 2026-11-04 Input-normalisation result |
 | Should production switch to FNO? | No. One gate failed narrowly. | unscaled | Reviewed | 2026-10-02 (latest) FNO readiness |
-| Do the networks beat simple methods without the power map? | No. On unnormalised inputs both were worse than a per-design-normalised linear model (0.0127). With normalised inputs they were not shown to differ, and the linear model still had the lowest median. | rescaled | Reviewed | 2026-11-03 Symmetric result; 2026-11-04 |
+| Do the networks beat simple methods without the power map? | No. On unnormalised inputs both were worse than a per-design-normalised linear model (0.0127, before the weighting fix, not rerun). With normalised inputs they were not shown to differ, and the linear model still had the lowest median. | rescaled | Reviewed | 2026-11-03 Symmetric result; 2026-11-04 |
 | Was the first blur baseline fair? | No, it was mis-scaled. Claims built on it are withdrawn. | unscaled | Reviewed | 2026-11-02 (later) diagnostics |
 | Does the power estimate help? | Yes, for all four setups tested. | unscaled | Reviewed | 2026-11-30 result and review |
 | Then do networks beat a blur of it? | Not shown overall. Exploratory split: blur better on 14 full-grid designs, networks better on 16 coarse-grid ones. | rescaled | Reviewed; split is post hoc | 2026-11-30 (review) |
-| Where does the gain come from? | Mostly from the map, which is HotSpot's own input (about 20 to about 2 on 5 designs). | x1000 | Reviewer's own control runs, not rerun | 2026-11-30 (integration review) |
-| Is the new model better on the 5 unseen designs? | Median 1.8 vs 4.6 for the blur (one seed), but it beat the blur on only 3 of the 5. Four of the five have the same circuit in training. | x1000 | Reviewed; single run | 2026-11-30 (integration review) |
-| Should the power U-Net be the default? | **No.** Family test: network 3.9, blur 2.7, linear 2.7. | x1000 | Author only | 2026-11-30 (family test result) |
+| Where does the gain come from? | Mostly from the map, which is HotSpot's own input (about 20 to about 2 on 5 designs, before the weighting fix). | x1000 | Reviewer's own control runs, not rerun | 2026-11-30 (integration review) |
+| Is the power-map model better in a single before-and-after run? | **Cannot be said.** Its score depends on which epoch is kept, chosen on 4 designs: 1.8 before the weighting fix, 4.9 after (blur 4.6), and 1.85 for the same run's last epoch. Do not quote any of these. | x1000 | Reviewed | 2026-12-03 cell-weighting rerun |
+| Should the power U-Net be the default? | **No.** Family test: network 4.2, blur 2.7, linear 2.7 (3.9 before the weighting fix; same decision). | x1000 | Reviewed 2026-12-03 | 2026-12-03 cell-weighting rerun |
 
 The blur is suggested as the quick HotSpot estimate. No blur predictor was added
 to the production scripts. The choice between the blur and the linear model was
 not tested. In the earlier power-map experiment, a network had about half the
 blur's error on the 16 coarse-grid designs. In the family test the two were about
-level there (6.1 and 6.3).
+level there (7.7 and 6.7 after the weighting fix).
 
 ### IR-drop and placement loop
 
@@ -437,8 +438,8 @@ and "three bumps" wording.
   without its conditions.
 - Do not use the 5-design result as proof for unfamiliar circuits.
 - 30 designs from 9 circuit families. They are not independent.
-- 3 of them (ihp-sg13g2) have labels and power estimates without cell-type
-  weighting. How much this moves any thermal number has not been measured.
+- Cell-type weighting was missing on 7 of them until 2026-12-03 (3 ihp-sg13g2
+  designs badly, 4 ibex builds by one cell). Older numbers in the log use the old data.
 
 **IR-drop**
 - Do not say the models beat blur decisively. That claim was withdrawn.

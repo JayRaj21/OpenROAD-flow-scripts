@@ -801,13 +801,8 @@ def fill_thermal(section, args, report, torch, key, checkpoint):
             report.error(report.rescale(gaussian_filter(estimates[k], width)), truths[k])
             < report.error(report.rescale(saved[k]), truths[k]) for k in estimates)
         # visible, not folded: without it the headline reads as a one-design result
-        plain = sum(k.startswith("ihp-") for k in estimates)
         blur_caveats.insert(0, f"This is not only this design: the blur has lower error than the saved model on {lower} of "
-                               f"{len(estimates)} designs" + (f" ({plain} of them, on ihp-sg13g2, have a power estimate "
-                               f"without cell-type weighting)." if plain else "."))
-        if key.startswith("ihp-"):
-            blur_caveats.insert(0, "This design's power estimate and reference heat map are not weighted by cell type "
-                                   "(its cell names were not recognised), unlike most designs.")
+                               f"{len(estimates)} designs.")
     else:
         section.update(status="partial", reason="no blur comparison")
         section["headline"] = (
@@ -818,7 +813,8 @@ def fill_thermal(section, args, report, torch, key, checkpoint):
     if "power model" in maps:
         section["limits"] += [
             f"The model that also gets the power map scores {errors['power model'] * 1000:.1f}: "
-            f"{GROUP_CAPTION.get(group, NO_RECORD)}.",
+            f"{GROUP_CAPTION.get(group, NO_RECORD)}. That score depends a lot on which saved copy of the model is kept, "
+            "so the family test is the fair comparison.",
             family_sentence(section, args, report.circuit(key)),
         ]
     else:
