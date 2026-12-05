@@ -95,6 +95,46 @@ flow/ml/
 
 ## Changelog
 
+### 2026-12-05 — EM fix loop phase 2: plan and judging rules, written before any run
+
+**Trial.** sky130hd aes, met4 and met5 straps 1.6 -> 3.02 um, pitch unchanged,
+in a copy of the grid file (`reliability/pdn_em_wide302.tcl`, selected with
+`PDN_TCL`; nothing under `platforms/` or `designs/` is edited). Two full flows
+with the same local image and platform files (no `PLATFORM_HOME`, so the image's
+platform copy is used, as for the existing build): `em_ref` unchanged and
+`em_wide302`. The judge is written and tested before the runs.
+
+**Verdict.** `candidate`, `rejected: <checks>` or `unverified: <checks>`; never
+"safe". Any failing check rejects; otherwise any check without a value is
+unverified.
+
+**Checks (em_wide302 against em_ref, at the stored precision, NO tolerance):**
+flow completes (a candidate-only failure is "routing did not complete"); setup
+and hold worst slack and total negative slack not lower, violation counts not
+higher; slew, capacitance and fan-out violations not higher; routing DRC and
+KLayout DRC not higher in any category and no new category; antenna nets and
+pins not higher; grid connectivity VDD and VSS connected (`check_power_grid`,
+cross-checked with the flow log); worst IR drop VDD and VSS not higher; units
+over limit (per layer, total and per-via-group reading) not higher on VDD and
+VSS; undefined units not more (else unverified); grid control (candidate straps
+3.02 um with 4 cuts per via4, reference 1.6 um with 1) and identical synthesis
+and floorplan files, else unverified. Timing moves a little with any layout
+change; the strict rule stands (the user's), and the drift of `em_ref` from the
+existing build is reported beside it.
+
+**Readouts, not judged:** largest usage, counts at 50% or more and over at 90 C,
+105 C estimate, per-group count, total power, routed nets, area, grid metal
+area, lower via cuts, and both variants with the design pin removed (because
+with the design's supply every met5 node is a source, which can flatter via4
+relief).
+
+**Corrections to phase 1.** VSS IR drop and connectivity (PDNSim message) ARE
+recorded by the flow for the existing build (VSS 3.25401e-3 V, VDD 2.09236e-3 V,
+all shapes connected), contrary to what the advice page and its log entry said.
+A KLayout DRC target exists and was simply never run. The advice page's command
+steps would not work as written under Docker (`DESIGN_HOME` is needed and the
+copied grid file must be inside the mounted tree). Not fixed in this step.
+
 ### 2026-12-04 (result) — EM advice report built; the first widening advice was wrong and is corrected
 
 `reliability/em_advise.py` (tests 26; 573 in all) writes `advice.html/json` next
